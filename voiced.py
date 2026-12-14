@@ -153,7 +153,8 @@ _WRITE_NOTED: dict = {}  # file -> when write-errors.txt last heard of it
 def write_failed(what: str, e: BaseException, lost: str = "") -> None:
     """A data file could not be written. Count it, and note it in write-errors.txt (a separate file, so the note
     lands even when voiced.log is the file that fails: Dec 10-12 lost two days with no trace) and on stderr.
-    Every failure is counted; the note is written on a file's first failure, then at most once a minute."""
+    Every failure is counted; the note is written on a file's first failure, then at most once a minute. Within
+    that minute only the counter and WRITE_ERRORS["last"] keep the newest lost line (ponytail: a deque if needed)."""
     with _WRITE_LOCK:
         WRITE_ERRORS["count"] += 1
         line = time.strftime("%Y-%m-%d %H:%M:%S ") + f"could not write {what}: {e!r} ({WRITE_ERRORS['count']} so far)"
@@ -565,7 +566,8 @@ class History:
         self.path, self.days = path, days
         self._lock = threading.Lock()
         self.items: list[dict] = []
-        self._dirty = False  # a write failed: the next write rewrites the whole file
+        self._dirty = False   # a write failed: the next write rewrites the whole file
+        self._unread = False  # the file could not be read at start: append only, never rewrite it
         self._load()
 
     def _load(self) -> None:
@@ -583,7 +585,7 @@ class History:
             pass
         except OSError as e:  # unreadable: never rewrite it from an empty list
             write_failed(f"{self.path.name} (read)", e)
-            self._dirty = True
+            self._unread = True
             return
         by_id: dict[str, dict] = {}
         for r in rows:  # later lines update earlier ones (status changes)
@@ -596,6 +598,8 @@ class History:
         self._rewrite()
 
     def _rewrite(self) -> None:
+        if self._unread:  # its old rows are not in memory: a rewrite would drop them
+            return
         try:
             tmp = self.path.with_suffix(".tmp")
             with tmp.open("w", encoding="utf-8") as f:
@@ -608,7 +612,7 @@ class History:
             write_failed(self.path.name, e)
 
     def _append(self, row: dict) -> None:
-        if self._dirty:  # an earlier write was lost: put every row back, not only this one
+        if self._dirty and not self._unread:  # an earlier write was lost: put every row back, not only this one
             self._rewrite()
             return
         try:

@@ -762,6 +762,20 @@ class WriteErrorTests(unittest.TestCase):
         h.add({"id": "b", "ts": time.time(), "text": "next"})
         self.assertEqual([r["id"] for r in voiced.History(p).items], ["a", "b"])
 
+    def test_an_unreadable_file_is_never_rewritten(self):
+        p = self.d / "h.jsonl"
+        p.write_text(json.dumps({"id": "old", "ts": time.time() - 5, "text": "keep me"}) + "\n", encoding="utf-8")
+        real = voiced.Path.open
+        voiced.Path.open = lambda path, *a, **k: (_ for _ in ()).throw(PermissionError("locked")) \
+            if path == p and not a else real(path, *a, **k)
+        try:
+            h = voiced.History(p)                                  # a short lock at start: nothing read
+        finally:
+            voiced.Path.open = real
+        h.add({"id": "new", "ts": time.time(), "text": "added"})
+        h.prune()
+        self.assertEqual([r["id"] for r in voiced.History(p).items], ["old", "new"])
+
     def test_notes_are_rate_limited_but_every_failure_counts(self):
         for _ in range(5):
             voiced.write_failed("busy.json", OSError("locked"))
