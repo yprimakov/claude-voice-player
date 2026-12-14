@@ -120,6 +120,21 @@ if %ERRORLEVEL%==0 (
     set /a FAIL+=1
 )
 
+:: -- 9. Data file writes ---------------------------------------
+echo.
+echo [9] Data file writes...
+set "WE=%LOCALAPPDATA%\local-tts\write-errors.txt"
+if defined VOICED_DATA set "WE=%VOICED_DATA%\write-errors.txt"
+if exist "%WE%" (
+    echo     FAIL  Some history, log or settings writes failed. Last lines of %WE%:
+    powershell -NoProfile -Command "Get-Content -Tail 3 -LiteralPath $env:WE"
+    echo           Fix the cause, then delete that file.
+    set /a FAIL+=1
+) else (
+    echo     OK  No failed writes recorded
+    set /a PASS+=1
+)
+
 :: -- Summary --------------------------------------------------
 echo.
 echo ============================================================

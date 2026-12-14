@@ -694,6 +694,52 @@ class PinTests(unittest.TestCase):
         self.assertEqual(voiced.active_sessions(0, root=root), {})
 
 
+class WriteErrorTests(unittest.TestCase):
+    """A data file that cannot be written leaves a trace (write-errors.txt, the counter, /state), never silence."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        old = os.environ.get("VOICED_DATA")
+        os.environ["VOICED_DATA"] = str(self.d)
+        self.addCleanup(lambda: os.environ.__setitem__("VOICED_DATA", old) if old else os.environ.pop("VOICED_DATA"))
+        self.n = voiced.WRITE_ERRORS["count"]
+
+    def errors(self):
+        f = self.d / "write-errors.txt"
+        return f.read_text(encoding="utf-8") if f.exists() else ""
+
+    def test_history_write_failure_is_recorded_and_rows_stay(self):
+        bad = self.d / "h.jsonl"
+        bad.mkdir()                                        # a folder where the file should be: every write fails
+        h = voiced.History(bad)
+        h.add({"id": "a", "ts": time.time(), "text": "kept"})
+        h.update("a", status="spoken")
+        self.assertEqual(h.get("a")["status"], "spoken")  # still in memory for the player
+        self.assertGreaterEqual(voiced.WRITE_ERRORS["count"] - self.n, 3)   # rewrite, add, update
+        self.assertIn("could not write h.jsonl", self.errors())
+
+    def test_log_failure_is_recorded(self):
+        (self.d / "voiced.log").mkdir()
+        voiced.log("hello")
+        self.assertIn("could not write voiced.log", self.errors())
+        self.assertIn("voiced.log", voiced.WRITE_ERRORS["last"])
+
+    def test_settings_failure_is_recorded_and_the_change_holds(self):
+        bad = self.d / "settings.json"
+        bad.mkdir()
+        st = voiced.Settings(bad)
+        st.update(summaries=False)
+        self.assertIs(st.get("summaries"), False)
+        self.assertIn("could not write settings.json", self.errors())
+
+    def test_state_shows_the_count(self):
+        vq = voiced.VoiceQueue(voiced.History(self.d / "ok.jsonl"), fake_synth, FakePlayer, settings=voiced.Settings())
+        self.addCleanup(vq.stop)
+        voiced.write_failed("x.json", OSError("disk full"))
+        self.assertEqual(vq.state()["write_errors"]["count"], voiced.WRITE_ERRORS["count"])
+        self.assertIn("disk full", vq.state()["write_errors"]["last"])
+
+
 class SingleDaemonTests(unittest.TestCase):
     def test_second_daemon_cannot_bind(self):
         srv = voiced.make_server(None, 0)
