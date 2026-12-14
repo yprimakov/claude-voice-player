@@ -40,6 +40,7 @@ class ThemeTests(unittest.TestCase):
     def setUpClass(cls):
         # No background disk lookups (real session files, and a lookup thread that frees a Tk image waits for a
         # mainloop these tests never run); test_window_never_reads_session_files turns them back on.
+        cls.addClassCleanup(setattr, voiced, "_later", voiced._later)
         cls._later, voiced._later = (voiced._later,), lambda *a: None
         d = Path(tempfile.mkdtemp())
         h = voiced.History(d / "h.jsonl")
@@ -58,7 +59,6 @@ class ThemeTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.w.quit()
-        voiced._later = cls._later[0]
 
     def pump_once(self):
         self.w.root.update()
