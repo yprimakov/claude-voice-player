@@ -71,8 +71,8 @@ THEMES = {
                      BODY="#dbe4f0", MUTED="#94a3b8", FAINT="#7d8aa0", EMBER="#93c5fd", INK=(255, 255, 255),
                      GLOW_WARM=(59, 130, 246), GLOW_COOL=(14, 165, 233), ORB_GLASS=(17, 26, 46),
                      ACC=("#60a5fa", "#3b82f6"), ACC_HI=("#93c5fd", "#60a5fa"), ACC_INK="#0b1220", ACC_RGB=(96, 165, 250), SW_KNOB="#f8fafc"),
-    # MadeFire design system v5, Paper: a linen sheet (SHEETS) with a copper foil edge. Ink, never black;
-    # Flame Paper for text, Flame for fills. CARD is the sheet's mean colour.
+    # MadeFire design system v5, Paper: a paper sheet (SHEETS) with a copper foil edge. Ink, never black;
+    # Flame Paper for text, Flame for fills. CARD is the base colour drawn behind and around the sheet.
     "daylight": dict(CARD="#F9F4EC", CARD_HI="#FFFBF5", HOVER="#EFE6DA", HAIR="#D8D1CA", FG="#1A1418",
                      BODY="#1A1418", MUTED="#5E5560", FAINT="#6B6069", EMBER="#B8320C", INK=(26, 20, 24),
                      GLOW_WARM=(255, 107, 44), GLOW_COOL=(240, 180, 136), ORB_GLASS=(255, 251, 245),
@@ -106,10 +106,9 @@ V5 = ("daylight", "madefire")  # v5 type: tracked mono eyebrows; the question is
 THEME_FONT_SCALE = {"graphite": (0.95, 0.95), "midnight": (0.95, 0.95)}
 THEME_NAMES = {"ember": "Ember", "graphite": "Graphite", "midnight": "Midnight", "daylight": "Daylight", "madefire": "MadeFire"}
 
-# The card as the v5 design system draws a panel: a two-stop fill, firelight from the corners (colour, peak, corner x, y,
-# reach as a share of the card's width and height), and a texture tile (assets/, 2x): linen multiplies, grain lies on top.
 # The card's paper: top-left colour to bottom-right colour, soft lights (rgb, peak, centre x, y, radius x, y as
-# parts of the card), then a tile. Two looks per theme; SHEET_LOOK picks one.
+# parts of the card), then a texture tile (assets/, 2x; linen multiplies, grain lies on top). Two looks per
+# theme; SHEET_LOOK picks one.
 SHEET_LOOKS = {
     "madefire": {
         "A": dict(top=(7, 6, 11), bottom=(17, 13, 24), diag=True, tile="grain", px=240,
@@ -566,16 +565,15 @@ class Art:
                 x, y = round(cx * w), round(cy * h)
                 im.paste(rgb, (x - rx, y - ry), g)
             try:
-                if not sh.get("tile"):
-                    raise OSError("no tile")
-                t, full = self.tile(sh["tile"], sh["px"]), I.new("RGBA", (w, h))
+                t, full = (self.tile(sh["tile"], sh["px"]), I.new("RGBA", (w, h))) if sh.get("tile") else (None, None)
+            except OSError:  # the tile file is missing: the plain fill
+                t = None
+            if t:
                 for ty in range(0, h, t.height):
                     for tx in range(0, w, t.width):
                         full.paste(t, (tx, ty))
                 im = (self.mul(im, full.convert("RGB")) if sh["tile"] == "linen" else
                       I.alpha_composite(im.convert("RGBA"), full).convert("RGB"))
-            except OSError:  # no tile file: the plain fill
-                pass
             self._cache[key] = im
         return self._cache[key]
 
@@ -4625,12 +4623,16 @@ class Widget:
         def watch():
             stuck = False
             while not self.vq._stop:
+                t0 = time.monotonic()
                 if stop.wait(1):
                     break
+                if time.monotonic() - t0 > 5:  # this 1 s wait took over 5 s: the machine slept, not a hang
+                    self._beat_at = time.monotonic()
+                    continue
                 late = time.monotonic() - self._beat_at
                 if late < HANG_S:
                     if stuck:
-                        self.api.log(f"player responsive again after the freeze")
+                        self.api.log("player responsive again after the freeze")
                     stuck = False
                 elif not stuck:
                     stuck = True

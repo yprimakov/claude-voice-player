@@ -673,7 +673,8 @@ class ThemeTests(unittest.TestCase):
                     self.assertIsNotNone(im)
 
     def test_spot_frame_under_budget(self):
-        """One pointer-light frame (the main-thread work for a pointer move) fits the 8 ms target."""
+        """One pointer-light frame (the light and the title effect for a pointer move) fits the 8 ms target,
+        for nine frames in ten, corners included."""
         import statistics
         w = self.w
         self.st.update(theme="madefire", spotlight="madefire")
@@ -688,8 +689,10 @@ class ThemeTests(unittest.TestCase):
             at = (x - x % 3, y - y % 3)  # the 3 px steps _spot uses
             t0 = time.perf_counter()
             w._spot_draw(at)
+            w._title_fire(n / 60)
             times.append((time.perf_counter() - t0) * 1000)
-        self.assertLess(statistics.median(times), 8, times)  # measured about 2 ms
+        self.addCleanup(w._title_fire, None)
+        self.assertLess(statistics.quantiles(times, n=10)[-1], 8, times)  # p90; measured about 2 ms median
 
     def test_hang_watch_writes_the_stuck_stack(self):
         w = self.w
@@ -720,7 +723,7 @@ class ThemeTests(unittest.TestCase):
                 w._set_mode(mode)
                 self.pump()
                 w._set_height(w._target_h)
-                self.assertEqual(w._sheet_pil.size, (w.Wp, w._target_h))  # the linen covers the whole card
+                self.assertEqual(w._sheet_pil.size, (w.Wp, w._target_h))  # the paper covers the whole card
                 self.assertEqual(w.c.itemcget(w.sheet, "state"), "disabled")
             self.assertGreater(len(w._sheet_pil.crop((100, 100, 160, 160)).getcolors(4000)), 8)  # it has a texture
             w._set_mode("panel")
