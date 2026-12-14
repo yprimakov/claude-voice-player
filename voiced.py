@@ -146,21 +146,33 @@ class Settings:
 
 
 WRITE_ERRORS = {"count": 0, "last": ""}  # data files that could not be written since start (/state shows it)
+_WRITE_LOCK = threading.Lock()
+_WRITE_NOTED: dict = {}  # file -> when write-errors.txt last heard of it
 
 
-def write_failed(what: str, e: BaseException) -> None:
-    """A data file could not be written. Count it, and say so on stderr and in write-errors.txt: a separate file,
-    so the note lands even when voiced.log is the file that fails (Dec 10-12 lost two days with no trace)."""
-    line = time.strftime("%Y-%m-%d %H:%M:%S ") + f"could not write {what}: {e!r}"
-    WRITE_ERRORS["count"] += 1
-    WRITE_ERRORS["last"] = line
-    if sys.stderr:  # None under pythonw
-        print(line, file=sys.stderr, flush=True)
+def write_failed(what: str, e: BaseException, lost: str = "") -> None:
+    """A data file could not be written. Count it, and note it in write-errors.txt (a separate file, so the note
+    lands even when voiced.log is the file that fails: Dec 10-12 lost two days with no trace) and on stderr.
+    Every failure is counted; the note is written on a file's first failure, then at most once a minute."""
+    with _WRITE_LOCK:
+        WRITE_ERRORS["count"] += 1
+        line = time.strftime("%Y-%m-%d %H:%M:%S ") + f"could not write {what}: {e!r} ({WRITE_ERRORS['count']} so far)"
+        if lost:
+            line += " | lost: " + " ".join(lost.split())[:500]
+        WRITE_ERRORS["last"] = line
+        if time.time() - _WRITE_NOTED.get(what, 0) < 60:
+            return
+        _WRITE_NOTED[what] = time.time()
+        try:
+            with (data_dir() / "write-errors.txt").open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:  # ponytail: the data folder itself is gone; the counter and stderr still have it
+            WRITE_ERRORS["last"] = line + " (write-errors.txt failed too)"
     try:
-        with (data_dir() / "write-errors.txt").open("a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except OSError:  # ponytail: the data folder itself is gone; the counter and stderr still have it
-        WRITE_ERRORS["last"] = line + " (write-errors.txt failed too)"
+        if sys.stderr:  # None under pythonw
+            print(line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # a closed stderr: the file and the counter have it
 
 
 def log(msg: str) -> None:
@@ -168,7 +180,7 @@ def log(msg: str) -> None:
         with (data_dir() / "voiced.log").open("a", encoding="utf-8") as f:
             f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
     except OSError as e:
-        write_failed("voiced.log", e)
+        write_failed("voiced.log", e, msg)
 
 
 # ---------------------------------------------------------------- where a reply came from
@@ -553,15 +565,26 @@ class History:
         self.path, self.days = path, days
         self._lock = threading.Lock()
         self.items: list[dict] = []
+        self._dirty = False  # a write failed: the next write rewrites the whole file
         self._load()
 
     def _load(self) -> None:
         cutoff = time.time() - self.days * 86400
+        rows = []
         try:
-            with self.path.open(encoding="utf-8") as f:
-                rows = [json.loads(line) for line in f if line.strip()]
-        except (OSError, ValueError):
-            rows = []
+            with self.path.open(encoding="utf-8", errors="replace") as f:
+                for n, line in enumerate(f, 1):
+                    if line.strip():
+                        try:
+                            rows.append(json.loads(line))
+                        except ValueError:  # one torn line (a crash mid-write) costs that line, not the history
+                            log(f"history.jsonl line {n} unreadable, skipped: {line.strip()[:200]}")
+        except FileNotFoundError:
+            pass
+        except OSError as e:  # unreadable: never rewrite it from an empty list
+            write_failed(f"{self.path.name} (read)", e)
+            self._dirty = True
+            return
         by_id: dict[str, dict] = {}
         for r in rows:  # later lines update earlier ones (status changes)
             if r.get("id"):
@@ -579,14 +602,20 @@ class History:
                 for r in self.items:
                     f.write(json.dumps(r, ensure_ascii=False) + "\n")
             os.replace(tmp, self.path)
-        except OSError as e:  # the rows stay in memory; the next rewrite or append tries again
+            self._dirty = False
+        except OSError as e:  # the rows stay in memory; the next write rewrites the whole file
+            self._dirty = True
             write_failed(self.path.name, e)
 
     def _append(self, row: dict) -> None:
+        if self._dirty:  # an earlier write was lost: put every row back, not only this one
+            self._rewrite()
+            return
         try:
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
         except OSError as e:
+            self._dirty = True
             write_failed(self.path.name, e)
 
     def add(self, item: dict) -> None:

@@ -126,8 +126,8 @@ echo [9] Data file writes...
 set "WE=%LOCALAPPDATA%\local-tts\write-errors.txt"
 if defined VOICED_DATA set "WE=%VOICED_DATA%\write-errors.txt"
 if exist "%WE%" (
-    echo     FAIL  Some history, log or settings writes failed. Last lines of %WE%:
-    powershell -NoProfile -Command "Get-Content -Tail 3 -LiteralPath $env:WE"
+    echo     FAIL  Some history, log or settings writes failed. Last lines:
+    powershell -NoProfile -Command "Write-Host ('          ' + $env:WE); Get-Content -Tail 3 -LiteralPath $env:WE"
     echo           Fix the cause, then delete that file.
     set /a FAIL+=1
 ) else (

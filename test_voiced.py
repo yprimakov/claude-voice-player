@@ -703,6 +703,7 @@ class WriteErrorTests(unittest.TestCase):
         os.environ["VOICED_DATA"] = str(self.d)
         self.addCleanup(lambda: os.environ.__setitem__("VOICED_DATA", old) if old else os.environ.pop("VOICED_DATA"))
         self.n = voiced.WRITE_ERRORS["count"]
+        voiced._WRITE_NOTED.clear()  # each test sees its first note
 
     def errors(self):
         f = self.d / "write-errors.txt"
@@ -720,8 +721,9 @@ class WriteErrorTests(unittest.TestCase):
 
     def test_log_failure_is_recorded(self):
         (self.d / "voiced.log").mkdir()
-        voiced.log("hello")
+        voiced.log("hello there")
         self.assertIn("could not write voiced.log", self.errors())
+        self.assertIn("lost: hello there", self.errors())
         self.assertIn("voiced.log", voiced.WRITE_ERRORS["last"])
 
     def test_settings_failure_is_recorded_and_the_change_holds(self):
@@ -731,6 +733,40 @@ class WriteErrorTests(unittest.TestCase):
         st.update(summaries=False)
         self.assertIs(st.get("summaries"), False)
         self.assertIn("could not write settings.json", self.errors())
+
+    def test_one_torn_line_costs_only_that_line(self):
+        p = self.d / "h.jsonl"
+        good = [{"id": "a", "ts": time.time() - 9, "text": "one"}, {"id": "b", "ts": time.time(), "text": "two"}]
+        p.write_text(json.dumps(good[0]) + "\n" + '{"id": "torn", "ts' + "\n" + json.dumps(good[1]) + "\n",
+                     encoding="utf-8")
+        h = voiced.History(p)
+        self.assertEqual([r["id"] for r in h.items], ["a", "b"])
+        self.assertEqual(len(voiced.History(p).items), 2)            # the rewrite kept both
+        self.assertIn("line 2 unreadable", (self.d / "voiced.log").read_text(encoding="utf-8"))
+
+    def test_a_lost_row_is_written_back_by_the_next_write(self):
+        p = self.d / "h.jsonl"
+        h = voiced.History(p)
+        real = voiced.Path.open
+        fail = [True]
+
+        def flaky(path, *a, **k):
+            if fail[0] and path == p and a[:1] == ("a",):
+                raise PermissionError("locked")
+            return real(path, *a, **k)
+        voiced.Path.open = flaky
+        try:
+            h.add({"id": "a", "ts": time.time(), "text": "lost once"})
+        finally:
+            voiced.Path.open = real
+        h.add({"id": "b", "ts": time.time(), "text": "next"})
+        self.assertEqual([r["id"] for r in voiced.History(p).items], ["a", "b"])
+
+    def test_notes_are_rate_limited_but_every_failure_counts(self):
+        for _ in range(5):
+            voiced.write_failed("busy.json", OSError("locked"))
+        self.assertEqual(voiced.WRITE_ERRORS["count"] - self.n, 5)
+        self.assertEqual(self.errors().count("busy.json"), 1)
 
     def test_state_shows_the_count(self):
         vq = voiced.VoiceQueue(voiced.History(self.d / "ok.jsonl"), fake_synth, FakePlayer, settings=voiced.Settings())
