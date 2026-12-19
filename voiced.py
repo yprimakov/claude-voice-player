@@ -566,6 +566,7 @@ class History:
     REWRITE_RETRY_S = 60  # after a failed full rewrite, the next one waits this long (appends still go through)
     LOAD_TRIES, LOAD_RETRY_S = 3, 0.2  # a brief lock at start (antivirus, OneDrive) gets a few more tries
     WRITER_IDLE_S = 30  # the writer thread stops after this long with nothing to write; the next change starts it
+    _NEVER = float("-inf")  # _rewrite_failed_at when no rewrite has failed (monotonic time can be under a minute)
 
     def __init__(self, path: Path, days: int = HISTORY_DAYS):
         self.path, self.days = path, days
@@ -578,10 +579,19 @@ class History:
         self.items: list[dict] = []
         self._dirty = False   # the file is behind memory (a write failed, or a prune): the writer rewrites it
         self._unread = False  # the file could not be read at start: append only, never rewrite it
-        self._rewrite_failed_at = 0.0  # when the last full rewrite failed (0: it has not)
+        # when the last full rewrite failed, on the monotonic clock: a wall-clock jump back must not put off an
+        # owed rewrite (wall-clock time is only for what goes in the file, like a row's ts)
+        self._rewrite_failed_at = self._NEVER
         self._pending: list[dict] = []  # rows to append, in the order they changed in memory
         self._busy = False  # the writer has taken rows and is writing them (outside _lock)
         self._writer: threading.Thread | None = None
+        # set by close() at shutdown: no writer thread from then on, add/update write on the calling thread
+        # (daemon threads can still change rows while the process exits, and a daemon writer would die with it)
+        self._closed = False
+        # after close: one thread has claimed the writing and writes until the queue is empty; other callers only
+        # queue their rows for it, so there is one writer at a time and file order = queue order, and nobody
+        # waits on another thread's (perhaps hung) write
+        self._draining = False
         self._load()
 
     def _load(self) -> None:
@@ -621,15 +631,20 @@ class History:
             self._dirty = True  # compact it: one line per row
             self._kick()
 
-    # -- the writer (callers hold _lock for _kick and _due; the writer thread alone does file I/O)
+    # -- the writer (callers hold _lock for _kick and _due; the writer thread alone does file I/O, until close)
     def _due(self) -> bool:
         """A full rewrite is owed and may run now."""
-        return self._dirty and not self._unread and time.time() - self._rewrite_failed_at >= self.REWRITE_RETRY_S
+        return self._dirty and not self._unread and time.monotonic() - self._rewrite_failed_at >= self.REWRITE_RETRY_S
+
+    def _settled(self) -> bool:
+        """Nothing is left to write: no queued rows, no write in progress, no full rewrite owed. Called with
+        _lock held."""
+        return not self._pending and not self._busy and not (self._dirty and not self._unread)
 
     def _kick(self) -> None:
-        """Wake the writer, starting it if it is not running. Called with _lock held; starts a plain thread only
-        (no Tk), so any thread may call it."""
-        if self._writer is None:
+        """Wake the writer, starting it if it is not running (never after close). Called with _lock held; starts
+        a plain thread only (no Tk), so any thread may call it."""
+        if self._writer is None and not self._closed:
             self._writer = threading.Thread(target=self._write_loop, name="history-writer", daemon=True)
             self._writer.start()
         self._cv.notify_all()
@@ -649,8 +664,12 @@ class History:
                             self._busy = True
                             break
                         self._cv.notify_all()  # flush() waiters: nothing left
+                        if self._closed:  # close(): callers write from now on
+                            self._writer = None
+                            self._cv.notify_all()
+                            return
                         if self._dirty and not self._unread:  # a failed rewrite: retry when its minute is up
-                            wait = max(0.05, self._rewrite_failed_at + self.REWRITE_RETRY_S - time.time())
+                            wait = max(0.05, self._rewrite_failed_at + self.REWRITE_RETRY_S - time.monotonic())
                         else:
                             wait = self.WRITER_IDLE_S
                         if not self._cv.wait(min(wait, self.WRITER_IDLE_S)) and not self._pending \
@@ -684,7 +703,7 @@ class History:
         except Exception as e:  # the rows stay in memory; a later rewrite writes the whole file, once a minute at most
             with self._lock:
                 self._dirty = True
-                self._rewrite_failed_at = time.time()
+                self._rewrite_failed_at = time.monotonic()
             write_failed(self.path.name, e)
             return False
 
@@ -700,33 +719,112 @@ class History:
 
     def flush(self, timeout: float = 5.0) -> bool:
         """Write everything queued now (an owed full rewrite too, without waiting out its retry minute) and wait,
-        up to `timeout` seconds, until the writer is done. True when nothing is left to write. Call it before
-        the process exits: the writer is a daemon thread."""
-        end = time.monotonic() + timeout
+        up to `timeout` seconds, until it is written. True only when nothing is left to write: False while rows
+        are queued or being written, or a full rewrite is still owed (it failed again on a failing disk). Never
+        writes on the calling thread, so a hung disk costs the caller `timeout` at most. At shutdown call close()
+        instead: the writer is a daemon thread."""
+        return self._flush(time.monotonic() + timeout, retry_owed=True)
+
+    def _flush(self, end: float, retry_owed: bool) -> bool:
         with self._cv:
-            if self._dirty and not self._unread:
-                self._rewrite_failed_at = 0.0  # one last try now, not in a minute
+            if retry_owed and self._dirty and not self._unread:
+                self._rewrite_failed_at = self._NEVER  # one last try now, not in a minute
             tried = self._rewrite_failed_at  # a rewrite that fails during this flush sets it again: stop waiting
-            if self._pending or self._due():
-                self._kick()
+
+            def start() -> None:
+                """Have the queue written: by the writer thread before close, by a one-off drain thread after
+                it (unless a writer or a drain is already at it: they take these rows too)."""
+                if not self._closed:
+                    self._kick()
+                elif (self._pending or self._due()) and self._claim():
+                    threading.Thread(target=self._drain, name="history-drain", daemon=True).start()
 
             def done() -> bool:
                 owed = self._due() and self._rewrite_failed_at == tried
                 return not self._pending and not self._busy and not owed
+            if self._pending or self._due():
+                start()
             while not done():
                 left = end - time.monotonic()
                 if left <= 0:
                     return False
-                if self._writer is None:  # the writer stopped (it died on an error): start another
-                    self._kick()
+                if self._writer is None:  # the writer stopped (it died on an error, or close stopped it)
+                    start()
                 self._cv.wait(min(left, 0.5))
-            return True
+            return self._settled()
+
+    def close(self, timeout: float = 5.0) -> bool:
+        """The last flush, at shutdown: write everything queued, stop the writer thread, and from then on have
+        add/update/prune write on the calling thread before they return (or, while another thread is writing,
+        queue their rows for it), so a row that a daemon thread changes while the process exits is not left in
+        a queue that nobody writes. Returns within `timeout` even on a hung disk. True when nothing is left to
+        write."""
+        end = time.monotonic() + timeout
+        self._flush(end, retry_owed=True)
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()  # an idle writer exits now; a busy one finishes what it took, then exits
+            while self._writer is not None:
+                left = end - time.monotonic()
+                if left <= 0:  # still writing (a hung disk): it takes later rows too, and exits when done
+                    return False
+                self._cv.wait(min(left, 0.5))
+        return self._flush(end, retry_owed=False)  # rows changed between the flush and here
+
+    def _claim(self) -> bool:
+        """After close: claim the writing, if nobody is at it. Called with _lock held."""
+        if not self._closed or self._draining or self._writer is not None or self._busy:
+            return False
+        self._draining = True
+        return True
+
+    def _drain(self) -> None:
+        """After close, by the thread that claimed the writing: write until the queue is empty, taking rows under
+        _lock and writing them outside it, then let go of the claim. Rows queued meanwhile are written too."""
+        try:
+            while True:
+                with self._cv:
+                    self._busy = False
+                    snapshot = None
+                    if self._due():
+                        snapshot = [dict(r) for r in self.items]
+                        self._dirty = False
+                    rows, self._pending = self._pending, []
+                    if snapshot is None and not rows:
+                        self._draining = False
+                        self._cv.notify_all()  # flush() waiters: nothing left
+                        return
+                    self._busy = True
+                if snapshot is not None:
+                    if not self._rewrite(snapshot) and rows:
+                        self._append(rows)
+                else:
+                    self._append(rows)
+        except BaseException as e:  # never silently: the rows stay in memory and the next caller rewrites the file
+            with self._cv:
+                self._dirty = True
+                self._busy = False
+                self._draining = False
+                self._cv.notify_all()
+            write_failed(self.path.name, e)
+            raise
+
+    def _write_now(self) -> None:
+        """After close: write what is queued, on this thread, unless a writer or another caller is already
+        writing (perhaps stuck on a hung disk): then it takes these rows too, and this caller does not wait."""
+        with self._cv:
+            claimed = self._claim()
+        if claimed:
+            self._drain()
 
     def add(self, item: dict) -> None:
         with self._lock:
             self.items.append(dict(item))
             self._pending.append(dict(item))
             self._kick()
+            closed = self._closed
+        if closed:
+            self._write_now()
 
     def update(self, item_id: str, **fields) -> None:
         with self._lock:
@@ -735,6 +833,9 @@ class History:
                     r.update(fields)
             self._pending.append({"id": item_id, **fields})
             self._kick()
+            closed = self._closed
+        if closed:
+            self._write_now()
 
     def get(self, item_id: str) -> dict | None:
         with self._lock:
@@ -749,6 +850,9 @@ class History:
             self.items = keep
             self._dirty = True
             self._kick()
+            closed = self._closed
+        if closed:
+            self._write_now()
 
     def since(self, cutoff: float) -> list[dict]:
         """Rows newer than `cutoff`, newest first (calls are picked by age, not by a row count)."""
@@ -2197,22 +2301,47 @@ def main(argv=None) -> int:
     if sys.platform == "win32":  # learn the Claude app's session ids now, so a click opens a session at once
         threading.Thread(target=desktop_session_id, args=("-",), daemon=True).start()
 
-    if args.no_window:
-        try:
-            while not vq._stop:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass
-    else:
-        from types import SimpleNamespace
-        from player import Widget
-        Widget(vq, SimpleNamespace(log=log, open_session=open_session, resume_session=resume_session,
-                                   desktop_app_id=desktop_app_id, type_into_desktop=type_into_desktop,
-                                   desktop_result=DESKTOP_RESULT)).run()
-    vq.stop()
-    server.shutdown()
-    history.flush(timeout=5)  # the writer is a daemon thread: rows still queued would go with the process
+    def run() -> None:
+        if args.no_window:
+            try:
+                while not vq._stop:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                pass
+        else:
+            from types import SimpleNamespace
+            from player import Widget
+            Widget(vq, SimpleNamespace(log=log, open_session=open_session, resume_session=resume_session,
+                                       desktop_app_id=desktop_app_id, type_into_desktop=type_into_desktop,
+                                       desktop_result=DESKTOP_RESULT)).run()
+    run_then_close(run, vq, server, history)
     return 0
+
+
+def run_then_close(run, vq, server, history: History) -> None:
+    """Run the window (or the headless wait), then shut down however it ended: an error in the Tk loop still
+    stops the queue and the server, and history.close() always runs last. The history writer is a daemon thread,
+    so rows still queued would go with the process; after close, rows that the other daemon threads (calls,
+    answers, summaries) still change are written on their own thread.
+    Every shutdown step runs even when one before it raised, and each failure is logged (under pythonw nothing
+    else would show it). The error that propagates is run()'s own, if it raised: a later shutdown error must not
+    hide why the window died. Otherwise the first shutdown error propagates."""
+    first: BaseException | None = None
+    try:
+        run()
+    except BaseException as e:
+        first = e
+        log(f"the window (or headless wait) ended with an error: {e!r}")
+    for what, step in (("vq.stop", vq.stop), ("server.shutdown", server.shutdown),
+                       ("history.close", lambda: history.close(timeout=5))):
+        try:
+            step()
+        except BaseException as e:
+            log(f"shutdown: {what} failed: {e!r}")
+            if first is None:
+                first = e
+    if first is not None:
+        raise first
 
 
 if __name__ == "__main__":

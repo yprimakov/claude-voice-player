@@ -877,7 +877,7 @@ class WriteErrorTests(unittest.TestCase):
         self.assertTrue(in_append.wait(5))
         h.add({"id": "c", "ts": time.time(), "text": "three"})     # taken with the next rewrite's snapshot
         c_queued.set()
-        self.assertTrue(h.flush())
+        self.assertFalse(h.flush())                                # the rewrite is still owed: flush says so
         on_disk = [json.loads(line)["id"] for line in p.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(on_disk, ["a", "c"])                      # the failed rewrite did not take c with it
         voiced.Path.open = real
@@ -979,6 +979,226 @@ class WriteErrorTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in h.items], ["old"])
         self.assertFalse(h._unread)
         self.assertNotIn("(read)", self.errors())
+
+    def test_close_runs_even_when_the_window_raises(self):
+        real = voiced.Path.open
+        paths = []
+
+        def slow(path, *a, **k):
+            if path in paths and a[:1] == ("a",):
+                time.sleep(0.3)                                    # rows are still queued when the window dies
+            return real(path, *a, **k)
+        voiced.Path.open = slow
+        self.addCleanup(setattr, voiced.Path, "open", real)
+        for stop_fails in (False, True):
+            p = self.d / f"h{int(stop_fails)}.jsonl"
+            paths.append(p)
+            h = voiced.History(p)
+            self.assertTrue(h.flush())
+            calls = []
+
+            def stop():
+                calls.append("stop")
+                if stop_fails:
+                    raise OSError("stop failed too")
+            vq = type("VQ", (), {"stop": staticmethod(stop)})()
+            server = type("S", (), {"shutdown": staticmethod(lambda: calls.append("shutdown"))})()
+
+            def run():
+                for n in range(3):
+                    h.add({"id": f"r{n}", "ts": time.time(), "text": "row"})
+                raise RuntimeError("Tk loop died")
+            with self.assertRaises(RuntimeError):                  # the window's error, not the later stop error
+                voiced.run_then_close(run, vq, server, h)
+            self.assertEqual(calls, ["stop", "shutdown"])          # each step runs even when the one before raised
+            log = (self.d / "voiced.log").read_text(encoding="utf-8")
+            self.assertIn("Tk loop died", log)                     # under pythonw only the log shows either
+            self.assertEqual("vq.stop failed" in log, stop_fails)  # the stop error is recorded, not lost
+            self.assertTrue(h._closed)                             # close ran last
+            self.assertIsNone(h._writer)
+            self.assertEqual([r["id"] for r in voiced.History(p).items], ["r0", "r1", "r2"])
+
+    def test_without_a_window_error_the_first_shutdown_error_propagates(self):
+        h = voiced.History(self.d / "h.jsonl")
+        calls = []
+
+        def fail(name):
+            def f(**_):
+                calls.append(name)
+                raise OSError(name + " failed")
+            return f
+        vq = type("VQ", (), {"stop": staticmethod(fail("stop"))})()
+        server = type("S", (), {"shutdown": staticmethod(fail("shutdown"))})()
+        with self.assertRaisesRegex(OSError, "stop failed"):
+            voiced.run_then_close(lambda: None, vq, server, h)
+        self.assertEqual(calls, ["stop", "shutdown"])
+        self.assertTrue(h._closed)
+        log = (self.d / "voiced.log").read_text(encoding="utf-8")
+        self.assertIn("vq.stop failed", log)
+        self.assertIn("server.shutdown failed", log)
+
+        h2 = voiced.History(self.d / "h2.jsonl")
+        h2.close = fail("close")                                   # history.close raising is recorded too
+        quiet = type("Q", (), {"stop": staticmethod(lambda: None), "shutdown": staticmethod(lambda: None)})()
+        with self.assertRaisesRegex(OSError, "close failed"):
+            voiced.run_then_close(lambda: None, quiet, quiet, h2)
+        self.assertIn("history.close failed", (self.d / "voiced.log").read_text(encoding="utf-8"))
+
+    def test_a_write_stuck_after_close_does_not_hang_close_or_flush(self):
+        p = self.d / "h.jsonl"
+        h = voiced.History(p)
+        h.add({"id": "a", "ts": time.time(), "text": "one"})
+        self.assertTrue(h.close())
+        real = voiced.Path.open
+        hold, entered, gate = [True], threading.Event(), threading.Event()
+
+        def hung(path, *a, **k):
+            if path == p and hold[0]:                              # the first write after close hangs (a dead share)
+                hold[0] = False
+                entered.set()
+                gate.wait(10)
+            return real(path, *a, **k)
+        voiced.Path.open = hung
+        self.addCleanup(setattr, voiced.Path, "open", real)
+        self.addCleanup(gate.set)
+        stuck = threading.Thread(target=h.add, args=({"id": "b", "ts": time.time(), "text": "two"},),
+                                 name="watch_answers", daemon=True)
+        stuck.start()
+        self.assertTrue(entered.wait(5))
+        t0 = time.monotonic()
+        for row in ("c", "d"):                                     # other daemon threads queue and return
+            t = threading.Thread(target=h.add, args=({"id": row, "ts": time.time(), "text": row},), daemon=True)
+            t.start()
+            t.join(1)
+            self.assertFalse(t.is_alive())
+        h.update("a", status="spoken")                             # the Tk thread too
+        self.assertLess(time.monotonic() - t0, 0.5)
+        t0 = time.monotonic()
+        self.assertFalse(h.close(timeout=0.5))                     # the shutdown close: bounded, says so
+        self.assertLess(time.monotonic() - t0, 1.0)
+        t0 = time.monotonic()
+        self.assertFalse(h.flush(timeout=0.5))
+        self.assertLess(time.monotonic() - t0, 1.0)
+        gate.set()                                                 # the disk comes back
+        stuck.join(5)
+        self.assertFalse(stuck.is_alive())
+        self.assertTrue(h.flush(timeout=5))
+        ids = [json.loads(line)["id"] for line in p.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(ids[-4:], ["b", "c", "d", "a"])           # file order = queue order
+        again = voiced.History(p)
+        self.assertEqual(again.items, h.items)
+
+    def test_many_threads_writing_after_close_match_memory(self):
+        p = self.d / "h.jsonl"
+        h = voiced.History(p)
+        self.assertTrue(h.close())
+
+        def work(n):
+            for i in range(25):
+                rid = f"t{n}-{i}"
+                h.add({"id": rid, "ts": time.time(), "text": rid})
+                h.update(rid, status="spoken", n=i)
+                if i % 5 == 0:
+                    h.update(f"t{n}-0", last=i)
+        threads = [threading.Thread(target=work, args=(n,), daemon=True) for n in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+        self.assertTrue(h.flush(timeout=5))
+        again = voiced.History(p)
+        self.assertEqual(len(h.items), 200)
+        self.assertEqual(sorted(again.items, key=lambda r: r["id"]), sorted(h.items, key=lambda r: r["id"]))
+
+    def test_rows_changed_after_close_are_written_by_their_caller(self):
+        p = self.d / "h.jsonl"
+        h = voiced.History(p)
+        h.add({"id": "a", "ts": time.time(), "text": "one"})
+        self.assertTrue(h.close())
+        self.assertIsNone(h._writer)
+        real = voiced.Path.open
+        writers = []
+
+        def spy(path, *a, **k):
+            if path in (p, p.with_suffix(".tmp")):
+                writers.append(threading.current_thread().name)
+            return real(path, *a, **k)
+        voiced.Path.open = spy
+        self.addCleanup(setattr, voiced.Path, "open", real)
+
+        def late():                                                # a daemon thread still at work after shutdown
+            h.add({"id": "b", "ts": time.time(), "text": "two"})
+            h.update("a", status="spoken")
+        t = threading.Thread(target=late, name="watch_answers")
+        t.start()
+        t.join(5)
+        self.assertEqual(set(writers), {"watch_answers"})          # on the caller's thread, no writer started
+        self.assertIsNone(h._writer)
+        again = voiced.History(p)                                  # on disk when add/update returned
+        self.assertEqual([r["id"] for r in again.items], ["a", "b"])
+        self.assertEqual(again.get("a")["status"], "spoken")
+        self.assertTrue(h.flush(timeout=0))                        # nothing left; flush after close does not hang
+
+    def test_flush_is_false_while_a_rewrite_is_owed(self):
+        p = self.d / "h.jsonl"
+        tmp = p.with_suffix(".tmp")
+        real = voiced.Path.open
+        down = [True]
+
+        def no_tmp(path, *a, **k):
+            if path == tmp and down[0]:
+                raise PermissionError("locked")                    # every full rewrite fails
+            return real(path, *a, **k)
+        voiced.Path.open = no_tmp
+        self.addCleanup(setattr, voiced.Path, "open", real)
+        h = voiced.History(p)                                      # its start-up rewrite fails
+        h.add({"id": "a", "ts": time.time(), "text": "one"})
+        self.assertFalse(h.flush())                                # the one last try failed: still owed
+        self.assertTrue(h._dirty)
+        down[0] = False
+        self.assertTrue(h.flush())                                 # the disk is back
+        self.assertFalse(h._dirty)
+        down[0] = True
+        with h._lock:
+            h._dirty = True
+        self.assertFalse(h.close())                                # close says so as well
+        down[0] = False
+        self.assertTrue(h.flush())                                 # after close the caller writes it
+        self.assertEqual([r["id"] for r in voiced.History(p).items], ["a"])
+
+    def test_rewrite_retry_ignores_a_wall_clock_jump_back(self):
+        p = self.d / "h.jsonl"
+        tmp = p.with_suffix(".tmp")
+        real = voiced.Path.open
+        tries = []
+
+        def first_fails(path, *a, **k):
+            if path == tmp:
+                tries.append(time.monotonic())
+                if len(tries) == 1:
+                    raise PermissionError("locked")
+            return real(path, *a, **k)
+        voiced.Path.open = first_fails
+        self.addCleanup(setattr, voiced.Path, "open", real)
+        real_time = voiced.time
+        jumped = type("T", (), {"time": staticmethod(lambda: real_time.time() - 3600),  # the clock goes back 1 h
+                                "monotonic": staticmethod(real_time.monotonic),
+                                "sleep": staticmethod(real_time.sleep)})
+        voiced.History.REWRITE_RETRY_S, old_retry = 0.5, voiced.History.REWRITE_RETRY_S
+        self.addCleanup(setattr, voiced.History, "REWRITE_RETRY_S", old_retry)
+        h = voiced.History(p)                                      # the start-up rewrite fails
+        self.assertTrue(wait(lambda: len(tries) == 1))
+        voiced.time = jumped
+        self.addCleanup(setattr, voiced, "time", real_time)
+        self.assertTrue(wait(lambda: len(tries) == 2, 3))          # retried on schedule, not an hour later
+        self.assertGreaterEqual(tries[1] - tries[0], 0.45)
+        self.assertTrue(wait(lambda: not h._dirty))
+        voiced.time = type("T", (), {"time": staticmethod(real_time.time), "monotonic": staticmethod(lambda: 5.0),
+                                     "sleep": staticmethod(real_time.sleep)})  # a machine booted seconds ago
+        fresh = voiced.History(self.d / "fresh.jsonl")
+        fresh.add({"id": "a", "ts": time.time(), "text": "one"})
+        self.assertTrue(wait(lambda: not fresh._dirty and not fresh._pending and not fresh._busy))  # due at once
+        voiced.time = real_time
 
     def test_notes_are_rate_limited_but_every_failure_counts(self):
         for _ in range(5):
