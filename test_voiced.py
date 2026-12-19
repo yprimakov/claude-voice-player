@@ -790,6 +790,81 @@ class WriteErrorTests(unittest.TestCase):
         self.assertIn("disk full", vq.state()["write_errors"]["last"])
 
 
+SID = "11111111-2222-3333-4444-555555555555"
+
+
+def slow_disk(test):
+    """Every session-file lookup takes 0.5 s (a cold or busy disk), on a temp APPDATA with one session."""
+    root = Path(tempfile.mkdtemp())
+    d = root / "Claude" / "claude-code-sessions" / "a" / "b"
+    d.mkdir(parents=True)
+    (d / "local_1.json").write_text(json.dumps({"cliSessionId": SID, "cwd": "C:/x/p1", "title": "Slow Disk",
+                                                "latestUserFrameAt": time.time() * 1000}), encoding="utf-8")
+    old = os.environ.get("APPDATA"), voiced._desktop_files, voiced.source_of
+
+    def reset():
+        voiced._THREADS.clear()
+        voiced._DESKTOP_MAP[:] = [0.0, {}]
+        voiced._ACTIVE[:] = [0.0, 0.0, {}]
+
+    def restore():
+        settle(pump=getattr(test, "pump_once", None))
+        os.environ["APPDATA"] = old[0] or ""
+        voiced._desktop_files, voiced.source_of = old[1], old[2]
+        reset()
+    def files(*a, **k):  # slow when it reads the disk, not when it answers from its cache
+        if time.time() - voiced._DESKTOP_MAP[0] >= 30:
+            time.sleep(0.5)
+        return old[1](*a, **k)
+
+    def source(*a, **k):
+        time.sleep(0.5)
+        return old[2](*a, **k)
+    os.environ["APPDATA"] = str(root)
+    voiced._desktop_files, voiced.source_of = files, source
+    reset()
+    test.addCleanup(restore)
+
+
+def settle(secs=5.0, pump=None):
+    """Wait until the background lookups are done. With a window, pump its events meanwhile: a lookup thread
+    that garbage-collects a Tk image waits for the window's loop to delete it."""
+    end = time.time() + secs
+    while voiced._LATER_KEYS and time.time() < end:
+        (pump or (lambda: None))()
+        time.sleep(0.02)
+    return not voiced._LATER_KEYS
+
+
+class OffThreadLookupTests(unittest.TestCase):
+    """The player's window asks with wait=False: a slow disk delays a title, never the window (the 3 s freezes)."""
+
+    def test_title_never_waits_for_the_disk(self):
+        slow_disk(self)
+        t0 = time.perf_counter()
+        self.assertEqual(voiced.thread_title(SID, wait=False), "")
+        self.assertLess(time.perf_counter() - t0, 0.1)
+        self.assertTrue(settle())
+        self.assertEqual(voiced.thread_title(SID, wait=False), "Slow Disk")  # the lookup landed in the cache
+
+    def test_active_sessions_never_wait_for_the_disk(self):
+        slow_disk(self)
+        t0 = time.perf_counter()
+        self.assertEqual(voiced.active_sessions(2, wait=False), {})
+        voiced.active_sessions(2, wait=False)                                  # asked again: one lookup, not two
+        self.assertLess(time.perf_counter() - t0, 0.1)
+        self.assertTrue(settle())
+        self.assertEqual(voiced.active_sessions(2, wait=False), {SID: "p1"})
+
+    def test_a_bad_lookup_does_not_stop_the_next(self):
+        voiced._later(("boom",), lambda: 1 / 0)
+        self.assertTrue(settle())
+        got = []
+        voiced._later(("ok",), got.append, 1)
+        self.assertTrue(settle())
+        self.assertEqual(got, [1])
+
+
 class SingleDaemonTests(unittest.TestCase):
     def test_second_daemon_cannot_bind(self):
         srv = voiced.make_server(None, 0)

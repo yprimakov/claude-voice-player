@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import re
 import sys
 import tempfile
@@ -1782,6 +1783,32 @@ def waiting_cli_sessions(root: Path | None = None, hours: float = 72, skip: set 
 _GENERIC_TITLE = re.compile(r"^(local session\b|new (session|chat|conversation)\b|untitled\b|claude code\b)", re.I)
 _THREADS: dict[str, tuple[float, str]] = {}   # session id -> (looked up at, title)
 _DESKTOP_MAP: list = [0.0, {}]                 # [built at, {cli session id: session file}]
+_LATER: queue.Queue = queue.Queue()
+_LATER_KEYS: set = set()
+_LATER_LOCK = threading.Lock()
+
+
+def _later(key, fn, *args) -> None:
+    """Run a disk lookup on one background thread, once per key at a time. The player's window calls this instead
+    of reading the session files itself: a slow disk then delays a title, never the window."""
+    with _LATER_LOCK:
+        if key in _LATER_KEYS:
+            return
+        _LATER_KEYS.add(key)
+        if not any(t.name == "lookups" for t in threading.enumerate()):
+            threading.Thread(target=_lookups, name="lookups", daemon=True).start()
+    _LATER.put((key, fn, args))
+
+
+def _lookups() -> None:
+    while True:
+        key, fn, args = _LATER.get()
+        try:
+            fn(*args)
+        except Exception as e:  # a bad file never stops the lookups
+            log(f"lookup {key!r}: {e!r}")
+        with _LATER_LOCK:
+            _LATER_KEYS.discard(key)
 
 
 def _desktop_files(root: Path | None = None, ttl: float = 30) -> dict:
@@ -1805,13 +1832,17 @@ def _desktop_files(root: Path | None = None, ttl: float = 30) -> dict:
 _ACTIVE: list = [0.0, 0.0, {}]  # [built at, for hours, {session id: project}]
 
 
-def active_sessions(hours: float, root: Path | None = None, ttl: float = 30) -> dict:
+def active_sessions(hours: float, root: Path | None = None, ttl: float = 30, wait: bool = True) -> dict:
     """Threads the user worked in lately: they typed into it (latestUserFrameAt) or opened it (lastFocusedAt) in the
-    Claude app within `hours`. {cli session id: project}. Cached for 30 s."""
+    Claude app within `hours`. {cli session id: project}. Cached for 30 s. wait=False never reads the disk: it
+    returns the cached answer (empty at first) and refreshes it in the background."""
     if not hours:
         return {}
     if root is None and time.time() - _ACTIVE[0] < ttl and _ACTIVE[1] == hours:
         return _ACTIVE[2]
+    if not wait and root is None:
+        _later(("active", hours), active_sessions, hours)
+        return _ACTIVE[2] if _ACTIVE[1] == hours else {}
     base = root or (Path(os.environ.get("APPDATA", "")) / "Claude" / "claude-code-sessions")
     cutoff, out = (time.time() - hours * 3600) * 1000, {}
     try:
@@ -1833,14 +1864,18 @@ def active_sessions(hours: float, root: Path | None = None, ttl: float = 30) -> 
     return out
 
 
-def thread_title(session_id: str, cwd: str = "", ttl: float = 30, root: Path | None = None) -> str:
+def thread_title(session_id: str, cwd: str = "", ttl: float = 30, root: Path | None = None, wait: bool = True) -> str:
     """The thread's own name: the Claude app's session title (the sidebar name, read fresh so renames show),
-    else a terminal transcript's summary line. Generic names ("Local session ...") count as none."""
+    else a terminal transcript's summary line. Generic names ("Local session ...") count as none.
+    wait=False never reads the disk: it returns the last title known ("" at first) and looks it up in the background."""
     if not session_id:
         return ""
     hit = _THREADS.get(session_id)
     if hit and time.time() - hit[0] < ttl and root is None:
         return hit[1]
+    if not wait and root is None:
+        _later(("title", session_id), thread_title, session_id, cwd, ttl)
+        return hit[1] if hit else ""
     title = ""
     f = _desktop_files(root).get(session_id)
     if f:

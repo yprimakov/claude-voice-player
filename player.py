@@ -1326,7 +1326,7 @@ class Widget:
         if not item:
             return ""
         try:
-            t = thread_title(item.get("session_id") or "", item.get("cwd") or "")
+            t = thread_title(item.get("session_id") or "", item.get("cwd") or "", wait=False)
         except Exception:
             t = ""
         t = t or item.get("thread") or ""
@@ -2701,7 +2701,7 @@ class Widget:
     # ---------------------------------------------------------- pins and priority
     def _active_projects(self) -> set:
         try:
-            return set(active_sessions(float(self.cfg.get("active_hours") or 0)).values())
+            return set(active_sessions(float(self.cfg.get("active_hours") or 0), wait=False).values())
         except Exception:
             return set()
 
@@ -3983,7 +3983,7 @@ class Widget:
         def pinned(y):
             """Pinned projects and threads, each with a Remove link."""
             items = [("pinned_projects", v, v) for v in cfg.get("pinned_projects")]
-            items += [("pinned_threads", v, (thread_title(v) or "a thread") + " (thread)") for v in cfg.get("pinned_threads")]
+            items += [("pinned_threads", v, (thread_title(v, wait=False) or next((r.get("thread") for r in self.vq.history.recent(500) if r.get("session_id") == v and r.get("thread")), None) or "a thread") + " (thread)") for v in cfg.get("pinned_threads")]
             c.create_text(x0, y + p(8), anchor="w", text="Pinned (their calls come first)", font=self.F["label"],
                           fill=BODY, tags=("set",))
             y += p(26)
