@@ -742,7 +742,7 @@ class WriteErrorTests(unittest.TestCase):
         h = voiced.History(p)
         self.assertEqual([r["id"] for r in h.items], ["a", "b"])
         self.assertEqual(len(voiced.History(p).items), 2)            # the rewrite kept both
-        self.assertIn("line 2 unreadable", (self.d / "voiced.log").read_text(encoding="utf-8"))
+        self.assertIn("h.jsonl line 2 unreadable", (self.d / "voiced.log").read_text(encoding="utf-8"))
 
     def test_a_lost_row_is_written_back_by_the_next_write(self):
         p = self.d / "h.jsonl"

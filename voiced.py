@@ -580,7 +580,7 @@ class History:
                         try:
                             rows.append(json.loads(line))
                         except ValueError:  # one torn line (a crash mid-write) costs that line, not the history
-                            log(f"history.jsonl line {n} unreadable, skipped: {line.strip()[:200]}")
+                            log(f"{self.path.name} line {n} unreadable, skipped: {line.strip()[:200]}")
         except FileNotFoundError:
             pass
         except OSError as e:  # unreadable: never rewrite it from an empty list
