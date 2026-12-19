@@ -58,7 +58,7 @@ if %ERRORLEVEL%==0 (
 :: -- 4. Claude Code hook registered ---------------------------
 echo.
 echo [4] Claude Code Stop hook...
-"venv\Scripts\python.exe" -c "import json,os; s=json.load(open(os.path.expanduser('~/.claude/settings.json'))); hooks=[h.get('command','') for section in s.get('hooks',{}).get('Stop',[]) for h in section.get('hooks',[])]; found=[h for h in hooks if 'kokoro_hook.bat' in h and os.path.isfile(h)]; print('    OK  Hook registered: '+found[0]) if found else print('    FAIL  Hook NOT found in settings.json')" 2>&1
+"venv\Scripts\python.exe" -c "import json,os,sys; s=json.load(open(os.path.expanduser('~/.claude/settings.json'))); hooks=[h.get('command','') for section in s.get('hooks',{}).get('Stop',[]) for h in section.get('hooks',[])]; reg=[h for h in hooks if 'kokoro_hook.bat' in h]; found=[h for h in reg if os.path.isfile(h)]; print('    OK  Hook registered: '+found[0]) if found else print('    FAIL  Hook registered but its launcher is missing: '+reg[0] if reg else '    FAIL  Hook NOT found in settings.json'); sys.exit(0 if found else 1)" 2>&1
 if %ERRORLEVEL%==0 (
     set /a PASS+=1
 ) else (
