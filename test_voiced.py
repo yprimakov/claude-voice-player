@@ -139,6 +139,7 @@ class QueueTests(unittest.TestCase):
         p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
         h = voiced.History(p)
         self.assertEqual([(r["id"], r.get("status")) for r in h.recent()], [("b", "spoken")])
+        self.assertTrue(h.flush())                                  # the writer thread compacts the file
         self.assertEqual(len(p.read_text(encoding="utf-8").splitlines()), 1)
 
 
@@ -240,6 +241,7 @@ class PushTests(unittest.TestCase):
                      and not r.get("dismissed") and not r.get("answer")]
             self.assertEqual([r["id"] for r in open_], [it2["id"]])              # upsert by id
             self.assertEqual(post("/calls/push", {"id": "x"})[0], 400)
+            self.assertTrue(vq.history.flush())
             again = voiced.History(path)                                          # survives a restart
             self.assertEqual(again.get(it2["id"])["push_id"], "poc-1")
             self.assertTrue(post("/calls/push/poc-1/done", {})[1]["ok"])
@@ -403,6 +405,7 @@ class AnswerPathTests(unittest.TestCase):
             self.assertEqual((a["id"], a["answer"], a["thread"]), ("c1", "Venture", "Ember OS Design"))
             self.assertEqual(vq.history.get(it["id"])["sent_answer"], "Venture")   # the call stays, marked sent
             self.assertFalse(vq.history.get(it["id"]).get("answer"))
+            self.assertTrue(vq.history.flush())
             again = voiced.VoiceQueue(voiced.History(path), fake_synth, FakePlayer)
             self.assertEqual(again.next_answer(0)["answer"], "Venture")          # persisted until acked
             again.stop()
@@ -716,7 +719,8 @@ class WriteErrorTests(unittest.TestCase):
         h.add({"id": "a", "ts": time.time(), "text": "kept"})
         h.update("a", status="spoken")
         self.assertEqual(h.get("a")["status"], "spoken")  # still in memory for the player
-        self.assertGreaterEqual(voiced.WRITE_ERRORS["count"] - self.n, 3)   # rewrite, add, update
+        h.flush()
+        self.assertGreaterEqual(voiced.WRITE_ERRORS["count"] - self.n, 2)   # the read, then the appends (one batch or two)
         self.assertIn("could not write h.jsonl", self.errors())
 
     def test_log_failure_is_recorded(self):
@@ -741,6 +745,7 @@ class WriteErrorTests(unittest.TestCase):
                      encoding="utf-8")
         h = voiced.History(p)
         self.assertEqual([r["id"] for r in h.items], ["a", "b"])
+        self.assertTrue(h.flush())
         self.assertEqual(len(voiced.History(p).items), 2)            # the rewrite kept both
         self.assertIn("h.jsonl line 2 unreadable", (self.d / "voiced.log").read_text(encoding="utf-8"))
 
@@ -754,12 +759,19 @@ class WriteErrorTests(unittest.TestCase):
             if fail[0] and path == p and a[:1] == ("a",):
                 raise PermissionError("locked")
             return real(path, *a, **k)
+        self.assertTrue(h.flush())                                 # the start-up rewrite is done
         voiced.Path.open = flaky
         try:
             h.add({"id": "a", "ts": time.time(), "text": "lost once"})
+            for _ in range(200):                                   # the writer tries the append (and fails)
+                if voiced.WRITE_ERRORS["count"] > self.n:
+                    break
+                time.sleep(0.01)
+            self.assertGreater(voiced.WRITE_ERRORS["count"], self.n)
         finally:
             voiced.Path.open = real
         h.add({"id": "b", "ts": time.time(), "text": "next"})
+        self.assertTrue(h.flush())
         self.assertEqual([r["id"] for r in voiced.History(p).items], ["a", "b"])
 
     def test_an_unreadable_file_is_never_rewritten(self):
@@ -774,6 +786,7 @@ class WriteErrorTests(unittest.TestCase):
             voiced.Path.open = real
         h.add({"id": "new", "ts": time.time(), "text": "added"})
         h.prune()
+        self.assertTrue(h.flush())
         self.assertEqual([r["id"] for r in voiced.History(p).items], ["old", "new"])
 
     def test_a_slow_rewrite_does_not_block_readers(self):
@@ -781,6 +794,7 @@ class WriteErrorTests(unittest.TestCase):
         h = voiced.History(p)
         h.add({"id": "old", "ts": time.time() - 30 * 86400, "text": "gone by prune"})
         h.add({"id": "keep", "ts": time.time(), "text": "kept"})
+        self.assertTrue(h.flush())
         tmp = p.with_suffix(".tmp")
         entered, release = threading.Event(), threading.Event()
         real = voiced.Path.open
@@ -792,18 +806,17 @@ class WriteErrorTests(unittest.TestCase):
             return real(path, *a, **k)
         voiced.Path.open = slow
         self.addCleanup(setattr, voiced.Path, "open", real)
-        t = threading.Thread(target=h.prune, daemon=True)          # prune rewrites the whole file
-        t.start()
-        self.assertTrue(entered.wait(5))
         t0 = time.monotonic()
+        h.prune()                                                  # prune owes a full rewrite: the writer does it
+        self.assertTrue(entered.wait(5))
         self.assertEqual(h.get("keep")["text"], "kept")            # the Tk thread's reads do not wait
         self.assertEqual([r["id"] for r in h.since(0)], ["keep"])
-        h.add({"id": "new", "ts": time.time(), "text": "while writing"})  # queued, written by the rewriting thread
+        h.add({"id": "new", "ts": time.time(), "text": "while writing"})  # queued, written after the rewrite
         h.update("keep", status="spoken")
         self.assertLess(time.monotonic() - t0, 1)
+        self.assertFalse(h.flush(timeout=0.2))                     # still writing: flush says so, it does not hang
         release.set()
-        t.join(5)
-        self.assertFalse(t.is_alive())
+        self.assertTrue(h.flush())
         again = voiced.History(p)
         self.assertEqual([r["id"] for r in again.items], ["keep", "new"])
         self.assertEqual(again.get("keep")["status"], "spoken")
@@ -829,16 +842,125 @@ class WriteErrorTests(unittest.TestCase):
         h_ref: list = []
         h = voiced.History(p)                                      # the start-up rewrite fails
         h_ref.append(h)
+        self.assertTrue(wait(lambda: len(held) == 1))
         self.assertEqual(len(tries), 1)
         for n in range(5):
             h.add({"id": f"r{n}", "ts": time.time(), "text": "row"})
+        self.assertTrue(wait(lambda: p.exists() and len(p.read_text(encoding="utf-8").splitlines()) == 5))
         self.assertEqual(len(tries), 1)                            # no rewrite per row within the minute
-        self.assertEqual(len(p.read_text(encoding="utf-8").splitlines()), 5)  # the appends still went through
         h._rewrite_failed_at -= voiced.History.REWRITE_RETRY_S + 1   # a minute later
         h.add({"id": "r5", "ts": time.time(), "text": "row"})
+        self.assertTrue(wait(lambda: len(held) == 2))
         self.assertEqual(len(tries), 2)                            # one more try
-        self.assertTrue(held)
         self.assertFalse(any(held))                                # write_failed never ran under History._lock
+
+    def test_a_failed_rewrite_still_appends_the_rows_it_took(self):
+        p = self.d / "h.jsonl"
+        tmp = p.with_suffix(".tmp")
+        h = voiced.History(p)
+        h.add({"id": "a", "ts": time.time(), "text": "one"})
+        self.assertTrue(h.flush())
+        real = voiced.Path.open
+        in_append, c_queued = threading.Event(), threading.Event()
+
+        def broken(path, *a, **k):
+            if path == tmp:
+                raise PermissionError("locked")                    # every full rewrite fails
+            if path == p and a[:1] == ("a",) and not in_append.is_set():
+                in_append.set()
+                c_queued.wait(5)                                   # c is queued while b's append fails
+                raise PermissionError("locked")                    # b is lost: the file owes a rewrite
+            return real(path, *a, **k)
+        voiced.Path.open = broken
+        self.addCleanup(setattr, voiced.Path, "open", real)
+        h.add({"id": "b", "ts": time.time(), "text": "two"})
+        self.assertTrue(in_append.wait(5))
+        h.add({"id": "c", "ts": time.time(), "text": "three"})     # taken with the next rewrite's snapshot
+        c_queued.set()
+        self.assertTrue(h.flush())
+        on_disk = [json.loads(line)["id"] for line in p.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(on_disk, ["a", "c"])                      # the failed rewrite did not take c with it
+        voiced.Path.open = real
+        self.assertTrue(h.flush())                                 # the disk is back: the rewrite catches up
+        self.assertEqual([r["id"] for r in voiced.History(p).items], ["a", "b", "c"])
+
+    def test_tk_thread_callers_never_touch_the_file(self):
+        p = self.d / "h.jsonl"
+        h = voiced.History(p)
+        h.add({"id": "old", "ts": time.time() - 30 * 86400, "text": "pruned"})
+        h.add({"id": "a", "ts": time.time(), "text": "one"})
+        self.assertTrue(h.flush())
+        real = voiced.Path.open
+        opened = []
+
+        def slow(path, *a, **k):
+            if path in (p, p.with_suffix(".tmp")):
+                opened.append(threading.current_thread())
+                time.sleep(0.3)                                    # a slow disk
+            return real(path, *a, **k)
+        voiced.Path.open = slow
+        self.addCleanup(setattr, voiced.Path, "open", real)
+        t0 = time.monotonic()
+        h.update("a", dismissed=True)                              # what player.py does on a click
+        h.add({"id": "b", "ts": time.time(), "text": "two"})
+        h.prune()
+        h.update("b", answer="Yes")
+        self.assertLess(time.monotonic() - t0, 0.2)                # none of them waited on the disk
+        self.assertTrue(h.flush())
+        self.assertTrue(opened)
+        self.assertNotIn(threading.main_thread(), opened)
+        self.assertEqual({t.name for t in opened}, {"history-writer"})
+        again = voiced.History(p)
+        self.assertEqual([r["id"] for r in again.items], ["a", "b"])
+        self.assertEqual((again.get("a")["dismissed"], again.get("b")["answer"]), (True, "Yes"))
+
+    def test_flush_waits_until_written(self):
+        p = self.d / "h.jsonl"
+        h = voiced.History(p)
+        self.assertTrue(h.flush())
+        real = voiced.Path.open
+
+        def slow(path, *a, **k):
+            if path == p:
+                time.sleep(0.2)
+            return real(path, *a, **k)
+        voiced.Path.open = slow
+        self.addCleanup(setattr, voiced.Path, "open", real)
+        for n in range(3):
+            h.add({"id": f"r{n}", "ts": time.time(), "text": "row"})
+        self.assertTrue(h.flush(timeout=5))
+        self.assertEqual(len(p.read_text(encoding="utf-8").splitlines()), 3)
+        self.assertTrue(h.flush(timeout=0))                        # nothing left: returns at once
+
+    def test_a_non_oserror_marks_the_file_behind(self):
+        p = self.d / "h.jsonl"
+        h = voiced.History(p)
+        self.assertTrue(h.flush())
+        real_json = voiced.json
+        bad = [True]
+
+        class J:
+            loads = staticmethod(json.loads)
+
+            @staticmethod
+            def dumps(*a, **k):
+                if bad[0] and isinstance(a[0], dict) and a[0].get("text") == "only once":  # other threads use json too
+                    bad[0] = False
+                    raise TypeError("Object of type X is not JSON serializable")
+                return json.dumps(*a, **k)
+        voiced.json = J
+        self.addCleanup(setattr, voiced, "json", real_json)
+        h.add({"id": "a", "ts": time.time(), "text": "only once"})  # its append raises TypeError
+        self.assertTrue(wait(lambda: "TypeError" in self.errors()))  # recorded, not dropped silently
+        self.assertTrue(h.flush())
+        self.assertFalse(h._dirty)
+        voiced.json = real_json
+        again = voiced.History(p)
+        self.assertEqual([r["id"] for r in again.items], ["a"])    # only a rewrite could have put it back
+        self.assertTrue(again.flush())                             # its start-up compaction is done before b
+        h.add({"id": "b", "ts": time.time(), "text": "two"})       # the writer is still alive
+        self.assertTrue(h.flush())
+        self.assertEqual([r["id"] for r in voiced.History(p).items], ["a", "b"])
 
     def test_a_brief_lock_at_start_is_retried(self):
         p = self.d / "h.jsonl"
