@@ -38,6 +38,10 @@ def ratio(x, y):
 class ThemeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # No background disk lookups (real session files, and a lookup thread that frees a Tk image waits for a
+        # mainloop these tests never run); test_window_never_reads_session_files turns them back on.
+        cls.addClassCleanup(setattr, voiced, "_later", voiced._later)
+        cls._later, voiced._later = (voiced._later,), lambda *a: None
         d = Path(tempfile.mkdtemp())
         h = voiced.History(d / "h.jsonl")
         cls.st = voiced.Settings(d / "settings.json")
@@ -55,6 +59,9 @@ class ThemeTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.w.quit()
+
+    def pump_once(self):
+        self.w.root.update()
 
     def pump(self, secs=0.35):
         end = time.time() + secs
@@ -187,7 +194,7 @@ class ThemeTests(unittest.TestCase):
     def test_thread_name_shown_and_cut_before_the_project(self):
         w = self.w
         old = player.thread_title
-        player.thread_title = lambda sid, cwd="": "Design System for the sample portal"
+        player.thread_title = lambda sid, cwd="", **k: "Design System for the sample portal"
         try:
             item = {"project": "acme.app", "session_id": "s"}
             opts = w._where(item)
@@ -203,7 +210,7 @@ class ThemeTests(unittest.TestCase):
             w._tick_once(force=True)
             self.pump(0.2)
             self.assertTrue(w.c.itemcget(w.call_from, "text").startswith("demo · Design"))  # its own line
-            player.thread_title = lambda sid, cwd="": "demo"                  # same as the project: hidden
+            player.thread_title = lambda sid, cwd="", **k: "demo"                  # same as the project: hidden
             self.assertEqual(w._where({"project": "demo", "session_id": "s"}), ("demo",))
         finally:
             player.thread_title = old
@@ -228,7 +235,7 @@ class ThemeTests(unittest.TestCase):
             self.w.vq.history.add(r)
             rows.append(r)
         old = player.active_sessions
-        player.active_sessions = lambda hours: {"p3": "worked"} if hours else {}
+        player.active_sessions = lambda hours, **k: {"p3": "worked"} if hours else {}
         try:
             self.st.update(pinned_projects=["starred"], pinned_threads=["p4"])
             order = [c["project"] for c in w._collect_calls_raw(None) if c["id"].startswith("pc")]
@@ -573,6 +580,25 @@ class ThemeTests(unittest.TestCase):
             w._spot_job = None
             st.update(theme="ember", spotlight="madefire", reduce_motion=False)
             w._rebuild()
+
+    def test_window_never_reads_session_files(self):
+        """The Dec 10-13 freezes: row titles and the active projects come from a background lookup."""
+        import gc
+        from test_voiced import SID, settle, slow_disk
+        gc.collect()  # Tk images are freed here, not on the lookup thread: outside mainloop that waits on Tk
+        gc.disable()
+        self.addCleanup(gc.enable)
+        stub, voiced._later = voiced._later, self._later[0]
+        self.addCleanup(setattr, voiced, "_later", stub)
+        slow_disk(self)
+        w = self.w
+        t0 = time.perf_counter()
+        w._thread({"session_id": SID, "cwd": "C:/x/p1", "project": "p1"})
+        w._active_projects()
+        w._tick_once(force=True)
+        self.assertLess(time.perf_counter() - t0, 0.25)
+        self.assertTrue(settle(pump=self.pump_once), voiced._LATER_KEYS)
+        self.assertEqual(w._thread({"session_id": SID, "cwd": "C:/x/p1", "project": "p1"}), "Slow Disk")
 
     def test_settings_scroll_stays_fast(self):
         """The Settings body scrolled to the bottom and back many times: each step and its repaint fit a frame
