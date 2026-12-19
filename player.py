@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 from voiced import (SKIPPED, active_sessions, answers_with_note, call_decisions, combined_answer, data_dir,
-                    decisions_of, thread_title)
+                    decisions_of, thread_title, write_failed)
 
 HANG_S = 3.0  # the UI thread missed its heartbeat this long: write every thread's stack to the data folder
 
@@ -4642,13 +4642,15 @@ class Widget:
                             f.write(f"player UI thread stuck {late:.1f}s; view={self.view} mode={self.mode}\n")
                             f.flush()  # faulthandler writes to the fd directly
                             faulthandler.dump_traceback(f, all_threads=True)
-                    except OSError:
-                        pass
+                        where = f"stacks in {path.name}"
+                    except OSError as e:
+                        write_failed(path.name, e)
+                        where = "no stack file (see write-errors.txt)"
                     for old in sorted(data_dir().glob("hang-*.txt"))[:-20]:  # keep the newest 20
                         try:
                             old.unlink(missing_ok=True)
                         except OSError:
-                            pass
-                    self.api.log(f"player froze ({late:.0f}s): stacks in {path.name}")
+                            pass  # an old dump that stays is harmless; the next pass tries again
+                    self.api.log(f"player froze ({late:.0f}s): {where}")
         beat()
         threading.Thread(target=watch, daemon=True, name="hang-watch").start()

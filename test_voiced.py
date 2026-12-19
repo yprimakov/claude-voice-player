@@ -694,6 +694,102 @@ class PinTests(unittest.TestCase):
         self.assertEqual(voiced.active_sessions(0, root=root), {})
 
 
+class WriteErrorTests(unittest.TestCase):
+    """A data file that cannot be written leaves a trace (write-errors.txt, the counter, /state), never silence."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        old = os.environ.get("VOICED_DATA")
+        os.environ["VOICED_DATA"] = str(self.d)
+        self.addCleanup(lambda: os.environ.__setitem__("VOICED_DATA", old) if old else os.environ.pop("VOICED_DATA"))
+        self.n = voiced.WRITE_ERRORS["count"]
+        voiced._WRITE_NOTED.clear()  # each test sees its first note
+
+    def errors(self):
+        f = self.d / "write-errors.txt"
+        return f.read_text(encoding="utf-8") if f.exists() else ""
+
+    def test_history_write_failure_is_recorded_and_rows_stay(self):
+        bad = self.d / "h.jsonl"
+        bad.mkdir()                                        # a folder where the file should be: every write fails
+        h = voiced.History(bad)
+        h.add({"id": "a", "ts": time.time(), "text": "kept"})
+        h.update("a", status="spoken")
+        self.assertEqual(h.get("a")["status"], "spoken")  # still in memory for the player
+        self.assertGreaterEqual(voiced.WRITE_ERRORS["count"] - self.n, 3)   # rewrite, add, update
+        self.assertIn("could not write h.jsonl", self.errors())
+
+    def test_log_failure_is_recorded(self):
+        (self.d / "voiced.log").mkdir()
+        voiced.log("hello there")
+        self.assertIn("could not write voiced.log", self.errors())
+        self.assertIn("lost: hello there", self.errors())
+        self.assertIn("voiced.log", voiced.WRITE_ERRORS["last"])
+
+    def test_settings_failure_is_recorded_and_the_change_holds(self):
+        bad = self.d / "settings.json"
+        bad.mkdir()
+        st = voiced.Settings(bad)
+        st.update(summaries=False)
+        self.assertIs(st.get("summaries"), False)
+        self.assertIn("could not write settings.json", self.errors())
+
+    def test_one_torn_line_costs_only_that_line(self):
+        p = self.d / "h.jsonl"
+        good = [{"id": "a", "ts": time.time() - 9, "text": "one"}, {"id": "b", "ts": time.time(), "text": "two"}]
+        p.write_text(json.dumps(good[0]) + "\n" + '{"id": "torn", "ts' + "\n" + json.dumps(good[1]) + "\n",
+                     encoding="utf-8")
+        h = voiced.History(p)
+        self.assertEqual([r["id"] for r in h.items], ["a", "b"])
+        self.assertEqual(len(voiced.History(p).items), 2)            # the rewrite kept both
+        self.assertIn("h.jsonl line 2 unreadable", (self.d / "voiced.log").read_text(encoding="utf-8"))
+
+    def test_a_lost_row_is_written_back_by_the_next_write(self):
+        p = self.d / "h.jsonl"
+        h = voiced.History(p)
+        real = voiced.Path.open
+        fail = [True]
+
+        def flaky(path, *a, **k):
+            if fail[0] and path == p and a[:1] == ("a",):
+                raise PermissionError("locked")
+            return real(path, *a, **k)
+        voiced.Path.open = flaky
+        try:
+            h.add({"id": "a", "ts": time.time(), "text": "lost once"})
+        finally:
+            voiced.Path.open = real
+        h.add({"id": "b", "ts": time.time(), "text": "next"})
+        self.assertEqual([r["id"] for r in voiced.History(p).items], ["a", "b"])
+
+    def test_an_unreadable_file_is_never_rewritten(self):
+        p = self.d / "h.jsonl"
+        p.write_text(json.dumps({"id": "old", "ts": time.time() - 5, "text": "keep me"}) + "\n", encoding="utf-8")
+        real = voiced.Path.open
+        voiced.Path.open = lambda path, *a, **k: (_ for _ in ()).throw(PermissionError("locked")) \
+            if path == p and not a else real(path, *a, **k)
+        try:
+            h = voiced.History(p)                                  # a short lock at start: nothing read
+        finally:
+            voiced.Path.open = real
+        h.add({"id": "new", "ts": time.time(), "text": "added"})
+        h.prune()
+        self.assertEqual([r["id"] for r in voiced.History(p).items], ["old", "new"])
+
+    def test_notes_are_rate_limited_but_every_failure_counts(self):
+        for _ in range(5):
+            voiced.write_failed("busy.json", OSError("locked"))
+        self.assertEqual(voiced.WRITE_ERRORS["count"] - self.n, 5)
+        self.assertEqual(self.errors().count("busy.json"), 1)
+
+    def test_state_shows_the_count(self):
+        vq = voiced.VoiceQueue(voiced.History(self.d / "ok.jsonl"), fake_synth, FakePlayer, settings=voiced.Settings())
+        self.addCleanup(vq.stop)
+        voiced.write_failed("x.json", OSError("disk full"))
+        self.assertEqual(vq.state()["write_errors"]["count"], voiced.WRITE_ERRORS["count"])
+        self.assertIn("disk full", vq.state()["write_errors"]["last"])
+
+
 SID = "11111111-2222-3333-4444-555555555555"
 
 

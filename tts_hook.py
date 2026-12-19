@@ -180,8 +180,8 @@ def _log(msg: str) -> None:
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as log:
             log.write(f"[tts_hook] {msg}\n")
-    except OSError:
-        pass
+    except OSError as e:  # never silent: Claude Code shows a hook's stderr in its transcript view
+        print(f"[tts_hook] could not write {LOG_FILE}: {e!r} | lost: {msg[:500]}", file=sys.stderr)
 
 
 def _post(path: str, payload: dict, timeout: float = 1.5) -> bool:

@@ -134,21 +134,55 @@ class Settings:
             self._v.update(ok)
             self.version += 1
             if self.path:
-                tmp = self.path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(self._v, indent=2), encoding="utf-8")
-                os.replace(tmp, self.path)
+                try:
+                    tmp = self.path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(self._v, indent=2), encoding="utf-8")
+                    os.replace(tmp, self.path)
+                except OSError as e:  # the change still holds until restart
+                    write_failed(self.path.name, e)
         return ok
 
     def reset(self) -> None:
         self.update(**{k: d for k, (_, d) in SETTINGS_SCHEMA.items()})
 
 
+WRITE_ERRORS = {"count": 0, "last": ""}  # data files that could not be written since start (/state shows it)
+_WRITE_LOCK = threading.Lock()
+_WRITE_NOTED: dict = {}  # file -> when write-errors.txt last heard of it
+
+
+def write_failed(what: str, e: BaseException, lost: str = "") -> None:
+    """A data file could not be written. Count it, and note it in write-errors.txt (a separate file, so the note
+    lands even when voiced.log is the file that fails: Dec 10-12 lost two days with no trace) and on stderr.
+    Every failure is counted; the note is written on a file's first failure, then at most once a minute. Within
+    that minute only the counter and WRITE_ERRORS["last"] keep the newest lost line (ponytail: a deque if needed)."""
+    with _WRITE_LOCK:
+        WRITE_ERRORS["count"] += 1
+        line = time.strftime("%Y-%m-%d %H:%M:%S ") + f"could not write {what}: {e!r} ({WRITE_ERRORS['count']} so far)"
+        if lost:
+            line += " | lost: " + " ".join(lost.split())[:500]
+        WRITE_ERRORS["last"] = line
+        if time.time() - _WRITE_NOTED.get(what, 0) < 60:
+            return
+        _WRITE_NOTED[what] = time.time()
+        try:
+            with (data_dir() / "write-errors.txt").open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:  # ponytail: the data folder itself is gone; the counter and stderr still have it
+            WRITE_ERRORS["last"] = line + " (write-errors.txt failed too)"
+    try:
+        if sys.stderr:  # None under pythonw
+            print(line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # a closed stderr: the file and the counter have it
+
+
 def log(msg: str) -> None:
     try:
         with (data_dir() / "voiced.log").open("a", encoding="utf-8") as f:
             f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
-    except OSError:
-        pass
+    except OSError as e:
+        write_failed("voiced.log", e, msg)
 
 
 # ---------------------------------------------------------------- where a reply came from
@@ -533,15 +567,27 @@ class History:
         self.path, self.days = path, days
         self._lock = threading.Lock()
         self.items: list[dict] = []
+        self._dirty = False   # a write failed: the next write rewrites the whole file
+        self._unread = False  # the file could not be read at start: append only, never rewrite it
         self._load()
 
     def _load(self) -> None:
         cutoff = time.time() - self.days * 86400
+        rows = []
         try:
-            with self.path.open(encoding="utf-8") as f:
-                rows = [json.loads(line) for line in f if line.strip()]
-        except (OSError, ValueError):
-            rows = []
+            with self.path.open(encoding="utf-8", errors="replace") as f:
+                for n, line in enumerate(f, 1):
+                    if line.strip():
+                        try:
+                            rows.append(json.loads(line))
+                        except ValueError:  # one torn line (a crash mid-write) costs that line, not the history
+                            log(f"{self.path.name} line {n} unreadable, skipped: {line.strip()[:200]}")
+        except FileNotFoundError:
+            pass
+        except OSError as e:  # unreadable: never rewrite it from an empty list
+            write_failed(f"{self.path.name} (read)", e)
+            self._unread = True
+            return
         by_id: dict[str, dict] = {}
         for r in rows:  # later lines update earlier ones (status changes)
             if r.get("id"):
@@ -553,25 +599,41 @@ class History:
         self._rewrite()
 
     def _rewrite(self) -> None:
-        tmp = self.path.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            for r in self.items:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        os.replace(tmp, self.path)
+        if self._unread:  # its old rows are not in memory: a rewrite would drop them
+            return
+        try:
+            tmp = self.path.with_suffix(".tmp")
+            with tmp.open("w", encoding="utf-8") as f:
+                for r in self.items:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            os.replace(tmp, self.path)
+            self._dirty = False
+        except OSError as e:  # the rows stay in memory; the next write rewrites the whole file
+            self._dirty = True
+            write_failed(self.path.name, e)
+
+    def _append(self, row: dict) -> None:
+        if self._dirty and not self._unread:  # an earlier write was lost: put every row back, not only this one
+            self._rewrite()
+            return
+        try:
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError as e:
+            self._dirty = True
+            write_failed(self.path.name, e)
 
     def add(self, item: dict) -> None:
         with self._lock:
             self.items.append(dict(item))
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(item, ensure_ascii=False) + "\n")
+            self._append(item)
 
     def update(self, item_id: str, **fields) -> None:
         with self._lock:
             for r in self.items:
                 if r["id"] == item_id:
                     r.update(fields)
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps({"id": item_id, **fields}, ensure_ascii=False) + "\n")
+            self._append({"id": item_id, **fields})
 
     def get(self, item_id: str) -> dict | None:
         with self._lock:
@@ -878,9 +940,12 @@ class VoiceQueue:
 
     def _save_answers(self) -> None:
         if self._answers_path:
-            tmp = self._answers_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._answers), encoding="utf-8")
-            os.replace(tmp, self._answers_path)
+            try:
+                tmp = self._answers_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self._answers), encoding="utf-8")
+                os.replace(tmp, self._answers_path)
+            except OSError as e:
+                write_failed(self._answers_path.name, e)
 
     def answer_push(self, item: dict, text: str) -> dict | None:
         """The user picked an option (or typed) on a pushed call: queue it for the thread. The call stays open,
@@ -1144,7 +1209,8 @@ class VoiceQueue:
                 cur["position"], cur["duration"] = round(p.position, 1), round(p.duration, 1)
             lite = lambda i: {k: x for k, x in i.items() if k != "message"}
             return {"paused": self.paused, "muted": self.muted, "current": lite(cur) if cur else None,
-                    "window": dict(self.window), "queue": [lite(i) for i in self.queue]}
+                    "window": dict(self.window), "queue": [lite(i) for i in self.queue],
+                    "write_errors": dict(WRITE_ERRORS)}
 
     def stop(self) -> None:
         with self._cv:
