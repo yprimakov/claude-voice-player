@@ -563,31 +563,52 @@ class Summarizer:
 
 # ---------------------------------------------------------------- history (text only, 7 days)
 class History:
+    REWRITE_RETRY_S = 60  # after a failed full rewrite, the next one waits this long (appends still go through)
+    LOAD_TRIES, LOAD_RETRY_S = 3, 0.2  # a brief lock at start (antivirus, OneDrive) gets a few more tries
+    WRITER_IDLE_S = 30  # the writer thread stops after this long with nothing to write; the next change starts it
+
     def __init__(self, path: Path, days: int = HISTORY_DAYS):
         self.path, self.days = path, days
+        # _lock guards the rows, the queue and the flags below, and is never held during file I/O: the Tk thread
+        # reads rows (get/since/recent) on every redraw and changes them (update) on clicks, so a slow or failing
+        # disk must not keep it waiting. Callers only change rows and queue them; one writer thread does every
+        # file write, in queue order, so the file order matches memory order.
         self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)  # wakes the writer (new work) and flush() (work done)
         self.items: list[dict] = []
-        self._dirty = False   # a write failed: the next write rewrites the whole file
+        self._dirty = False   # the file is behind memory (a write failed, or a prune): the writer rewrites it
         self._unread = False  # the file could not be read at start: append only, never rewrite it
+        self._rewrite_failed_at = 0.0  # when the last full rewrite failed (0: it has not)
+        self._pending: list[dict] = []  # rows to append, in the order they changed in memory
+        self._busy = False  # the writer has taken rows and is writing them (outside _lock)
+        self._writer: threading.Thread | None = None
         self._load()
 
     def _load(self) -> None:
         cutoff = time.time() - self.days * 86400
-        rows = []
-        try:
-            with self.path.open(encoding="utf-8", errors="replace") as f:
-                for n, line in enumerate(f, 1):
-                    if line.strip():
-                        try:
-                            rows.append(json.loads(line))
-                        except ValueError:  # one torn line (a crash mid-write) costs that line, not the history
-                            log(f"{self.path.name} line {n} unreadable, skipped: {line.strip()[:200]}")
-        except FileNotFoundError:
-            pass
-        except OSError as e:  # unreadable: never rewrite it from an empty list
-            write_failed(f"{self.path.name} (read)", e)
-            self._unread = True
-            return
+        rows: list = []
+        for attempt in range(1, self.LOAD_TRIES + 1):
+            rows = []
+            try:
+                with self.path.open(encoding="utf-8", errors="replace") as f:
+                    for n, line in enumerate(f, 1):
+                        if line.strip():
+                            try:
+                                rows.append(json.loads(line))
+                            except ValueError:  # one torn line (a crash mid-write) costs that line, not the history
+                                log(f"{self.path.name} line {n} unreadable, skipped: {line.strip()[:200]}")
+                break
+            except FileNotFoundError:
+                break
+            except OSError as e:
+                if attempt < self.LOAD_TRIES:
+                    time.sleep(self.LOAD_RETRY_S)
+                    continue
+                # still unreadable: never rewrite it from an empty list (ponytail: no reload-and-merge later,
+                # merging a file read late with rows added since risks losing either)
+                write_failed(f"{self.path.name} (read)", e)
+                self._unread = True
+                return
         by_id: dict[str, dict] = {}
         for r in rows:  # later lines update earlier ones (status changes)
             if r.get("id"):
@@ -596,44 +617,124 @@ class History:
         for r in self.items:  # rows saved before worktrees were mapped to their main repository
             if r.get("cwd") and _WORKTREE.search(r["cwd"]):
                 r["project"] = source_of(r["cwd"])["project"]
-        self._rewrite()
+        with self._lock:
+            self._dirty = True  # compact it: one line per row
+            self._kick()
 
-    def _rewrite(self) -> None:
-        if self._unread:  # its old rows are not in memory: a rewrite would drop them
-            return
+    # -- the writer (callers hold _lock for _kick and _due; the writer thread alone does file I/O)
+    def _due(self) -> bool:
+        """A full rewrite is owed and may run now."""
+        return self._dirty and not self._unread and time.time() - self._rewrite_failed_at >= self.REWRITE_RETRY_S
+
+    def _kick(self) -> None:
+        """Wake the writer, starting it if it is not running. Called with _lock held; starts a plain thread only
+        (no Tk), so any thread may call it."""
+        if self._writer is None:
+            self._writer = threading.Thread(target=self._write_loop, name="history-writer", daemon=True)
+            self._writer.start()
+        self._cv.notify_all()
+
+    def _write_loop(self) -> None:
+        try:
+            while True:
+                with self._cv:
+                    self._busy = False
+                    while True:
+                        snapshot = None
+                        if self._due():
+                            snapshot = [dict(r) for r in self.items]
+                            self._dirty = False
+                        rows, self._pending = self._pending, []
+                        if snapshot is not None or rows:
+                            self._busy = True
+                            break
+                        self._cv.notify_all()  # flush() waiters: nothing left
+                        if self._dirty and not self._unread:  # a failed rewrite: retry when its minute is up
+                            wait = max(0.05, self._rewrite_failed_at + self.REWRITE_RETRY_S - time.time())
+                        else:
+                            wait = self.WRITER_IDLE_S
+                        if not self._cv.wait(min(wait, self.WRITER_IDLE_S)) and not self._pending \
+                                and not (self._dirty and not self._unread):
+                            self._writer = None  # idle: the next _kick starts a new writer
+                            return
+                if snapshot is not None:
+                    if not self._rewrite(snapshot) and rows:
+                        # the snapshot held these rows, but the file did not get it: append them so a restart
+                        # keeps them (a duplicate line is harmless: later lines win on load)
+                        self._append(rows)
+                else:
+                    self._append(rows)
+        except BaseException as e:  # never silently: the rows stay in memory and the next writer rewrites the file
+            with self._cv:
+                self._dirty = True
+                self._busy = False
+                self._writer = None
+                self._cv.notify_all()
+            write_failed(self.path.name, e)
+            raise
+
+    def _rewrite(self, rows: list[dict]) -> bool:
         try:
             tmp = self.path.with_suffix(".tmp")
             with tmp.open("w", encoding="utf-8") as f:
-                for r in self.items:
+                for r in rows:
                     f.write(json.dumps(r, ensure_ascii=False) + "\n")
             os.replace(tmp, self.path)
-            self._dirty = False
-        except OSError as e:  # the rows stay in memory; the next write rewrites the whole file
-            self._dirty = True
+            return True
+        except Exception as e:  # the rows stay in memory; a later rewrite writes the whole file, once a minute at most
+            with self._lock:
+                self._dirty = True
+                self._rewrite_failed_at = time.time()
             write_failed(self.path.name, e)
+            return False
 
-    def _append(self, row: dict) -> None:
-        if self._dirty and not self._unread:  # an earlier write was lost: put every row back, not only this one
-            self._rewrite()
-            return
+    def _append(self, rows: list[dict]) -> None:
         try:
             with self.path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        except OSError as e:
-            self._dirty = True
+                for r in rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        except Exception as e:  # these rows were lost: the next rewrite puts every row back, not only these
+            with self._lock:
+                self._dirty = True
             write_failed(self.path.name, e)
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Write everything queued now (an owed full rewrite too, without waiting out its retry minute) and wait,
+        up to `timeout` seconds, until the writer is done. True when nothing is left to write. Call it before
+        the process exits: the writer is a daemon thread."""
+        end = time.monotonic() + timeout
+        with self._cv:
+            if self._dirty and not self._unread:
+                self._rewrite_failed_at = 0.0  # one last try now, not in a minute
+            tried = self._rewrite_failed_at  # a rewrite that fails during this flush sets it again: stop waiting
+            if self._pending or self._due():
+                self._kick()
+
+            def done() -> bool:
+                owed = self._due() and self._rewrite_failed_at == tried
+                return not self._pending and not self._busy and not owed
+            while not done():
+                left = end - time.monotonic()
+                if left <= 0:
+                    return False
+                if self._writer is None:  # the writer stopped (it died on an error): start another
+                    self._kick()
+                self._cv.wait(min(left, 0.5))
+            return True
 
     def add(self, item: dict) -> None:
         with self._lock:
             self.items.append(dict(item))
-            self._append(item)
+            self._pending.append(dict(item))
+            self._kick()
 
     def update(self, item_id: str, **fields) -> None:
         with self._lock:
             for r in self.items:
                 if r["id"] == item_id:
                     r.update(fields)
-            self._append({"id": item_id, **fields})
+            self._pending.append({"id": item_id, **fields})
+            self._kick()
 
     def get(self, item_id: str) -> dict | None:
         with self._lock:
@@ -643,9 +744,11 @@ class History:
         with self._lock:
             cutoff = time.time() - self.days * 86400
             keep = [r for r in self.items if r.get("ts", 0) >= cutoff]
-            if len(keep) != len(self.items):
-                self.items = keep
-                self._rewrite()
+            if len(keep) == len(self.items):
+                return
+            self.items = keep
+            self._dirty = True
+            self._kick()
 
     def since(self, cutoff: float) -> list[dict]:
         """Rows newer than `cutoff`, newest first (calls are picked by age, not by a row count)."""
@@ -2108,6 +2211,7 @@ def main(argv=None) -> int:
                                    desktop_result=DESKTOP_RESULT)).run()
     vq.stop()
     server.shutdown()
+    history.flush(timeout=5)  # the writer is a daemon thread: rows still queued would go with the process
     return 0
 
 
