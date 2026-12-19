@@ -1008,12 +1008,107 @@ class WriteErrorTests(unittest.TestCase):
                 for n in range(3):
                     h.add({"id": f"r{n}", "ts": time.time(), "text": "row"})
                 raise RuntimeError("Tk loop died")
-            with self.assertRaises(OSError if stop_fails else RuntimeError):
+            with self.assertRaises(RuntimeError):                  # the window's error, not the later stop error
                 voiced.run_then_close(run, vq, server, h)
             self.assertEqual(calls, ["stop", "shutdown"])          # each step runs even when the one before raised
+            log = (self.d / "voiced.log").read_text(encoding="utf-8")
+            self.assertIn("Tk loop died", log)                     # under pythonw only the log shows either
+            self.assertEqual("vq.stop failed" in log, stop_fails)  # the stop error is recorded, not lost
             self.assertTrue(h._closed)                             # close ran last
             self.assertIsNone(h._writer)
             self.assertEqual([r["id"] for r in voiced.History(p).items], ["r0", "r1", "r2"])
+
+    def test_without_a_window_error_the_first_shutdown_error_propagates(self):
+        h = voiced.History(self.d / "h.jsonl")
+        calls = []
+
+        def fail(name):
+            def f(**_):
+                calls.append(name)
+                raise OSError(name + " failed")
+            return f
+        vq = type("VQ", (), {"stop": staticmethod(fail("stop"))})()
+        server = type("S", (), {"shutdown": staticmethod(fail("shutdown"))})()
+        with self.assertRaisesRegex(OSError, "stop failed"):
+            voiced.run_then_close(lambda: None, vq, server, h)
+        self.assertEqual(calls, ["stop", "shutdown"])
+        self.assertTrue(h._closed)
+        log = (self.d / "voiced.log").read_text(encoding="utf-8")
+        self.assertIn("vq.stop failed", log)
+        self.assertIn("server.shutdown failed", log)
+
+        h2 = voiced.History(self.d / "h2.jsonl")
+        h2.close = fail("close")                                   # history.close raising is recorded too
+        quiet = type("Q", (), {"stop": staticmethod(lambda: None), "shutdown": staticmethod(lambda: None)})()
+        with self.assertRaisesRegex(OSError, "close failed"):
+            voiced.run_then_close(lambda: None, quiet, quiet, h2)
+        self.assertIn("history.close failed", (self.d / "voiced.log").read_text(encoding="utf-8"))
+
+    def test_a_write_stuck_after_close_does_not_hang_close_or_flush(self):
+        p = self.d / "h.jsonl"
+        h = voiced.History(p)
+        h.add({"id": "a", "ts": time.time(), "text": "one"})
+        self.assertTrue(h.close())
+        real = voiced.Path.open
+        hold, entered, gate = [True], threading.Event(), threading.Event()
+
+        def hung(path, *a, **k):
+            if path == p and hold[0]:                              # the first write after close hangs (a dead share)
+                hold[0] = False
+                entered.set()
+                gate.wait(10)
+            return real(path, *a, **k)
+        voiced.Path.open = hung
+        self.addCleanup(setattr, voiced.Path, "open", real)
+        self.addCleanup(gate.set)
+        stuck = threading.Thread(target=h.add, args=({"id": "b", "ts": time.time(), "text": "two"},),
+                                 name="watch_answers", daemon=True)
+        stuck.start()
+        self.assertTrue(entered.wait(5))
+        t0 = time.monotonic()
+        for row in ("c", "d"):                                     # other daemon threads queue and return
+            t = threading.Thread(target=h.add, args=({"id": row, "ts": time.time(), "text": row},), daemon=True)
+            t.start()
+            t.join(1)
+            self.assertFalse(t.is_alive())
+        h.update("a", status="spoken")                             # the Tk thread too
+        self.assertLess(time.monotonic() - t0, 0.5)
+        t0 = time.monotonic()
+        self.assertFalse(h.close(timeout=0.5))                     # the shutdown close: bounded, says so
+        self.assertLess(time.monotonic() - t0, 1.0)
+        t0 = time.monotonic()
+        self.assertFalse(h.flush(timeout=0.5))
+        self.assertLess(time.monotonic() - t0, 1.0)
+        gate.set()                                                 # the disk comes back
+        stuck.join(5)
+        self.assertFalse(stuck.is_alive())
+        self.assertTrue(h.flush(timeout=5))
+        ids = [json.loads(line)["id"] for line in p.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(ids[-4:], ["b", "c", "d", "a"])           # file order = queue order
+        again = voiced.History(p)
+        self.assertEqual(again.items, h.items)
+
+    def test_many_threads_writing_after_close_match_memory(self):
+        p = self.d / "h.jsonl"
+        h = voiced.History(p)
+        self.assertTrue(h.close())
+
+        def work(n):
+            for i in range(25):
+                rid = f"t{n}-{i}"
+                h.add({"id": rid, "ts": time.time(), "text": rid})
+                h.update(rid, status="spoken", n=i)
+                if i % 5 == 0:
+                    h.update(f"t{n}-0", last=i)
+        threads = [threading.Thread(target=work, args=(n,), daemon=True) for n in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+        self.assertTrue(h.flush(timeout=5))
+        again = voiced.History(p)
+        self.assertEqual(len(h.items), 200)
+        self.assertEqual(sorted(again.items, key=lambda r: r["id"]), sorted(h.items, key=lambda r: r["id"]))
 
     def test_rows_changed_after_close_are_written_by_their_caller(self):
         p = self.d / "h.jsonl"
