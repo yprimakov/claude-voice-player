@@ -563,31 +563,47 @@ class Summarizer:
 
 # ---------------------------------------------------------------- history (text only, 7 days)
 class History:
+    REWRITE_RETRY_S = 60  # after a failed full rewrite, the next one waits this long (appends still go through)
+    LOAD_TRIES, LOAD_RETRY_S = 3, 0.2  # a brief lock at start (antivirus, OneDrive) gets a few more tries
+
     def __init__(self, path: Path, days: int = HISTORY_DAYS):
         self.path, self.days = path, days
+        # _lock guards the rows and the flags below, and is never held during file I/O: the Tk thread reads rows
+        # (get/since/recent) on every redraw, so a slow or failing disk must not keep it waiting.
         self._lock = threading.Lock()
         self.items: list[dict] = []
-        self._dirty = False   # a write failed: the next write rewrites the whole file
+        self._dirty = False   # the file is behind memory (a write failed, or a prune): the next write rewrites it
         self._unread = False  # the file could not be read at start: append only, never rewrite it
+        self._rewrite_failed_at = 0.0  # when the last full rewrite failed (0: it has not)
+        self._pending: list[dict] = []  # rows to append, in the order they changed in memory
+        self._writing = False  # one thread at a time writes the file, and drains _pending before it stops
         self._load()
 
     def _load(self) -> None:
         cutoff = time.time() - self.days * 86400
-        rows = []
-        try:
-            with self.path.open(encoding="utf-8", errors="replace") as f:
-                for n, line in enumerate(f, 1):
-                    if line.strip():
-                        try:
-                            rows.append(json.loads(line))
-                        except ValueError:  # one torn line (a crash mid-write) costs that line, not the history
-                            log(f"{self.path.name} line {n} unreadable, skipped: {line.strip()[:200]}")
-        except FileNotFoundError:
-            pass
-        except OSError as e:  # unreadable: never rewrite it from an empty list
-            write_failed(f"{self.path.name} (read)", e)
-            self._unread = True
-            return
+        rows: list = []
+        for attempt in range(1, self.LOAD_TRIES + 1):
+            rows = []
+            try:
+                with self.path.open(encoding="utf-8", errors="replace") as f:
+                    for n, line in enumerate(f, 1):
+                        if line.strip():
+                            try:
+                                rows.append(json.loads(line))
+                            except ValueError:  # one torn line (a crash mid-write) costs that line, not the history
+                                log(f"{self.path.name} line {n} unreadable, skipped: {line.strip()[:200]}")
+                break
+            except FileNotFoundError:
+                break
+            except OSError as e:
+                if attempt < self.LOAD_TRIES:
+                    time.sleep(self.LOAD_RETRY_S)
+                    continue
+                # still unreadable: never rewrite it from an empty list (ponytail: no reload-and-merge later,
+                # merging a file read late with rows added since risks losing either)
+                write_failed(f"{self.path.name} (read)", e)
+                self._unread = True
+                return
         by_id: dict[str, dict] = {}
         for r in rows:  # later lines update earlier ones (status changes)
             if r.get("id"):
@@ -596,44 +612,76 @@ class History:
         for r in self.items:  # rows saved before worktrees were mapped to their main repository
             if r.get("cwd") and _WORKTREE.search(r["cwd"]):
                 r["project"] = source_of(r["cwd"])["project"]
-        self._rewrite()
+        with self._lock:
+            self._dirty = True  # compact it: one line per row
+        self._write()
 
-    def _rewrite(self) -> None:
-        if self._unread:  # its old rows are not in memory: a rewrite would drop them
-            return
+    def _write(self) -> None:
+        """Write what changed. The caller has already changed the rows (under _lock) and queued its row in
+        _pending. If another thread is writing, it picks the row up before it stops; otherwise this thread
+        writes, outside _lock, until nothing is left."""
+        with self._lock:
+            if self._writing:
+                return
+            self._writing = True
+        try:
+            while True:
+                with self._lock:
+                    snapshot = None
+                    if self._dirty and not self._unread and \
+                            time.time() - self._rewrite_failed_at >= self.REWRITE_RETRY_S:
+                        snapshot = [dict(r) for r in self.items]  # holds every queued row: the queue goes
+                        self._pending = []
+                        self._dirty = False
+                    rows, self._pending = self._pending, []
+                    if snapshot is None and not rows:
+                        self._writing = False
+                        return
+                if snapshot is not None:
+                    self._rewrite(snapshot)
+                else:
+                    self._append(rows)
+        except BaseException:
+            with self._lock:
+                self._writing = False
+            raise
+
+    def _rewrite(self, rows: list[dict]) -> None:
         try:
             tmp = self.path.with_suffix(".tmp")
             with tmp.open("w", encoding="utf-8") as f:
-                for r in self.items:
+                for r in rows:
                     f.write(json.dumps(r, ensure_ascii=False) + "\n")
             os.replace(tmp, self.path)
-            self._dirty = False
-        except OSError as e:  # the rows stay in memory; the next write rewrites the whole file
-            self._dirty = True
+        except OSError as e:  # the rows stay in memory; a later write rewrites the whole file, once a minute at most
+            with self._lock:
+                self._dirty = True
+                self._rewrite_failed_at = time.time()
             write_failed(self.path.name, e)
 
-    def _append(self, row: dict) -> None:
-        if self._dirty and not self._unread:  # an earlier write was lost: put every row back, not only this one
-            self._rewrite()
-            return
+    def _append(self, rows: list[dict]) -> None:
         try:
             with self.path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        except OSError as e:
-            self._dirty = True
+                for r in rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        except OSError as e:  # these rows were lost: the next rewrite puts every row back, not only these
+            with self._lock:
+                self._dirty = True
             write_failed(self.path.name, e)
 
     def add(self, item: dict) -> None:
         with self._lock:
             self.items.append(dict(item))
-            self._append(item)
+            self._pending.append(dict(item))
+        self._write()
 
     def update(self, item_id: str, **fields) -> None:
         with self._lock:
             for r in self.items:
                 if r["id"] == item_id:
                     r.update(fields)
-            self._append({"id": item_id, **fields})
+            self._pending.append({"id": item_id, **fields})
+        self._write()
 
     def get(self, item_id: str) -> dict | None:
         with self._lock:
@@ -643,9 +691,11 @@ class History:
         with self._lock:
             cutoff = time.time() - self.days * 86400
             keep = [r for r in self.items if r.get("ts", 0) >= cutoff]
-            if len(keep) != len(self.items):
-                self.items = keep
-                self._rewrite()
+            if len(keep) == len(self.items):
+                return
+            self.items = keep
+            self._dirty = True
+        self._write()
 
     def since(self, cutoff: float) -> list[dict]:
         """Rows newer than `cutoff`, newest first (calls are picked by age, not by a row count)."""

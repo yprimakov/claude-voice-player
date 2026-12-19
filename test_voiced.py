@@ -776,6 +776,88 @@ class WriteErrorTests(unittest.TestCase):
         h.prune()
         self.assertEqual([r["id"] for r in voiced.History(p).items], ["old", "new"])
 
+    def test_a_slow_rewrite_does_not_block_readers(self):
+        p = self.d / "h.jsonl"
+        h = voiced.History(p)
+        h.add({"id": "old", "ts": time.time() - 30 * 86400, "text": "gone by prune"})
+        h.add({"id": "keep", "ts": time.time(), "text": "kept"})
+        tmp = p.with_suffix(".tmp")
+        entered, release = threading.Event(), threading.Event()
+        real = voiced.Path.open
+
+        def slow(path, *a, **k):
+            if path == tmp:
+                entered.set()
+                release.wait(10)                                   # a disk that takes its time
+            return real(path, *a, **k)
+        voiced.Path.open = slow
+        self.addCleanup(setattr, voiced.Path, "open", real)
+        t = threading.Thread(target=h.prune, daemon=True)          # prune rewrites the whole file
+        t.start()
+        self.assertTrue(entered.wait(5))
+        t0 = time.monotonic()
+        self.assertEqual(h.get("keep")["text"], "kept")            # the Tk thread's reads do not wait
+        self.assertEqual([r["id"] for r in h.since(0)], ["keep"])
+        h.add({"id": "new", "ts": time.time(), "text": "while writing"})  # queued, written by the rewriting thread
+        h.update("keep", status="spoken")
+        self.assertLess(time.monotonic() - t0, 1)
+        release.set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        again = voiced.History(p)
+        self.assertEqual([r["id"] for r in again.items], ["keep", "new"])
+        self.assertEqual(again.get("keep")["status"], "spoken")
+
+    def test_failed_rewrites_retry_at_most_once_a_minute(self):
+        p = self.d / "h.jsonl"
+        tmp = p.with_suffix(".tmp")
+        real = voiced.Path.open
+        tries = []
+
+        def no_tmp(path, *a, **k):
+            if path == tmp:
+                tries.append(time.time())
+                raise PermissionError("locked")
+            return real(path, *a, **k)
+        voiced.Path.open = no_tmp
+        self.addCleanup(setattr, voiced.Path, "open", real)
+        real_failed = voiced.write_failed
+        held = []
+        voiced.write_failed = lambda *a, **k: (held.append(h_ref[0]._lock.locked() if h_ref else False),
+                                               real_failed(*a, **k))
+        self.addCleanup(setattr, voiced, "write_failed", real_failed)
+        h_ref: list = []
+        h = voiced.History(p)                                      # the start-up rewrite fails
+        h_ref.append(h)
+        self.assertEqual(len(tries), 1)
+        for n in range(5):
+            h.add({"id": f"r{n}", "ts": time.time(), "text": "row"})
+        self.assertEqual(len(tries), 1)                            # no rewrite per row within the minute
+        self.assertEqual(len(p.read_text(encoding="utf-8").splitlines()), 5)  # the appends still went through
+        h._rewrite_failed_at -= voiced.History.REWRITE_RETRY_S + 1   # a minute later
+        h.add({"id": "r5", "ts": time.time(), "text": "row"})
+        self.assertEqual(len(tries), 2)                            # one more try
+        self.assertTrue(held)
+        self.assertFalse(any(held))                                # write_failed never ran under History._lock
+
+    def test_a_brief_lock_at_start_is_retried(self):
+        p = self.d / "h.jsonl"
+        p.write_text(json.dumps({"id": "old", "ts": time.time() - 5, "text": "keep me"}) + "\n", encoding="utf-8")
+        real = voiced.Path.open
+        locked = [1]                                               # the first read fails, the second works
+
+        def brief(path, *a, **k):
+            if path == p and not a and locked[0]:
+                locked[0] -= 1
+                raise PermissionError("locked")
+            return real(path, *a, **k)
+        voiced.Path.open = brief
+        self.addCleanup(setattr, voiced.Path, "open", real)
+        h = voiced.History(p)
+        self.assertEqual([r["id"] for r in h.items], ["old"])
+        self.assertFalse(h._unread)
+        self.assertNotIn("(read)", self.errors())
+
     def test_notes_are_rate_limited_but_every_failure_counts(self):
         for _ in range(5):
             voiced.write_failed("busy.json", OSError("locked"))

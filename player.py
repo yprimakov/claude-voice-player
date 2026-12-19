@@ -4636,21 +4636,24 @@ class Widget:
                     stuck = False
                 elif not stuck:
                     stuck = True
-                    path = data_dir() / time.strftime("hang-%Y%m%d-%H%M%S.txt")
-                    try:
+                    try:  # data_dir() inside too: an error here must not end this thread
+                        path = data_dir() / time.strftime("hang-%Y%m%d-%H%M%S.txt")
                         with open(path, "w", encoding="utf-8") as f:
                             f.write(f"player UI thread stuck {late:.1f}s; view={self.view} mode={self.mode}\n")
                             f.flush()  # faulthandler writes to the fd directly
                             faulthandler.dump_traceback(f, all_threads=True)
                         where = f"stacks in {path.name}"
                     except OSError as e:
-                        write_failed(path.name, e)
+                        write_failed("hang-*.txt", e)  # one name for every dump, so the once-a-minute note applies
                         where = "no stack file (see write-errors.txt)"
-                    for old in sorted(data_dir().glob("hang-*.txt"))[:-20]:  # keep the newest 20
-                        try:
-                            old.unlink(missing_ok=True)
-                        except OSError:
-                            pass  # an old dump that stays is harmless; the next pass tries again
+                    try:
+                        for old in sorted(data_dir().glob("hang-*.txt"))[:-20]:  # keep the newest 20
+                            try:
+                                old.unlink(missing_ok=True)
+                            except OSError:
+                                pass  # an old dump that stays is harmless; the next pass tries again
+                    except OSError:
+                        pass  # the folder cannot be listed: the next freeze tries again
                     self.api.log(f"player froze ({late:.0f}s): {where}")
         beat()
         threading.Thread(target=watch, daemon=True, name="hang-watch").start()
