@@ -740,6 +740,29 @@ class ThemeTests(unittest.TestCase):
             w._hang_stop.set()
             player.HANG_S = old
 
+    def test_top_rim_over_light_and_sheet(self):
+        """The top rim, like the other three, lies over the card's light and its sheet: under them, the top edge had
+        no rim and the corner arcs (drawn on top) ended in a notch."""
+        w, st = self.w, self.st
+        try:
+            for name in player.THEMES:
+                for fx in ("all", "off"):
+                    st.update(theme=name, spotlight=fx)
+                    w._rebuild()
+                    for mode in ("cap", "panel"):
+                        with self.subTest(theme=name, fx=fx, mode=mode):
+                            w._set_mode(mode)
+                            self.pump()
+                            w._glow_rings(1.0)
+                            order = w.c.find_all()
+                            under = [w.sheet, w.glow_cap, w.glow_pan, *w.c.find_withtag("ring")]
+                            for rim in (w.rim_top, w.rim_l, w.rim_r, w.rim_b):
+                                self.assertGreater(order.index(rim), max(order.index(i) for i in under))
+        finally:
+            st.update(theme="ember", spotlight="madefire")
+            w._rebuild()
+            w._set_mode("cap")
+
     def test_paper_sheet(self):
         w, st = self.w, self.st
         try:
