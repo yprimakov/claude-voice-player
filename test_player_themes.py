@@ -761,6 +761,7 @@ class ThemeTests(unittest.TestCase):
         finally:
             st.update(theme="ember", spotlight="madefire")
             w._rebuild()
+            w._set_mode("cap")
 
     def test_paper_sheet(self):
         w, st = self.w, self.st

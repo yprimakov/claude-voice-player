@@ -1472,8 +1472,7 @@ class Widget:
         self._sheet_name = self.cfg.get("theme") if self.cfg.get("theme") in SHEETS else None
         self._sheet_key = None
         self.sheet = c.create_image(0, 0, anchor="nw", tags=("bg",), state="hidden")
-        # the rim over the light and the sheet: created before them, the top edge was painted over (a notch where
-        # the corner arcs, drawn above everything, met a top edge with no rim)
+        # all four rims over the light and the sheet
         self.rim_top = c.create_line(0, 0, Wp, 0, fill=HAIR, tags=("bg",))
         self.rim_l = c.create_line(0, 0, 0, self.h, fill=HAIR, tags=("bg",))
         self.rim_r = c.create_line(Wp - 1, 0, Wp - 1, self.h, fill=HAIR, tags=("bg",))
